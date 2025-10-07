@@ -1,0 +1,20 @@
+{
+  "name": "SPM Status Monitor",
+  "id": "spm-status-monitor",
+  "version": "0.1.0",
+  "author": "tian2418671-sys",
+  "description": "SPM 状态监控与数据表格（集成 SPM 6.0/5.5/MVU，支持自动写入 8.1 表格）",
+  "entry": "index.js",
+  "frontend": true,
+  "requires": [],
+  "homepage": "https://github.com/tian2418671-sys/spm-status-monitor",
+  "license": "MIT",
+  "keywords": [
+    "sillytavern",
+    "spm",
+    "monitor",
+    "extension",
+    "mvu",
+    "status"
+  ]
+}
