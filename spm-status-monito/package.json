@@ -1,7 +1,7 @@
 {
   "name": "spm-status-monitor-extension",
-  "version": "0.1.0",
-  "description": "SPM 状态监控与数据表格（集成 SPM 6.0/5.5/MVU，支持自动写入 8.1 表格）",
+  "version": "8.3.0",
+  "description": "SPM 状态监控与数据表格V8.3（集成 SPM 6.0/5.5/MVU，支持自动写入 8.1 表格，完整自检系统）",
   "private": true,
   "type": "module",
   "main": "index.js",

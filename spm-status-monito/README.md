@@ -1,14 +1,34 @@
-# SPM Status Monitor (SillyTavern Extension)
+# SPM Status Monitor V8.3 (SillyTavern Extens### 主要功能
+
+1. **总览页面**：显示当前系统状态、角色、人格、技巧等关键信息
+2. **角色视图**：按角色展示最近状态，支持筛选和状态徽章
+3. **数据表格**：完整的数据记录，支持搜索、排序、分页
+4. **诊断自检**：
+   - 🏥 **系统健康检查**：四项核心检查，总体健康度评分
+   - 🔧 **系统验证**：功能完整性测试，故障诊断
+   - 📊 **性能监控**：响应时间、内存使用、缓存效率
+   - 💡 **智能建议**：基于检查结果的优化建议
+5. **设置页面**：配置自动写入、主题、刷新间隔等选项
+
+### 新增V8.3功能
+
+- ✨ **完整自检系统**：实现UI面板设计草图中的所有自检功能要求
+- 🏥 **健康度评分**：SPM 5.5系统、SPM 6.0监督层、数据完整性、本地存储四项检查
+- 🧪 **验证测试**：依赖项检查、数据读写测试、MVU表格操作验证
+- 📈 **可视化报告**：详细的健康检查报告和验证结果弹窗
+- 🔍 **故障诊断**：自动检测"完全没有效果"问题的根本原因
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](https://opensource.org/licenses/MIT)
-[![Version](https://img.shields.io/badge/version-0.1.0-blue.svg)](https://github.com/tian2418671-sys/SMPZTL)
+[![Version](https://img.shields.io/badge/version-8.3.0-blue.svg)](https://github.com/tian2418671-sys/SMPZTL)
 
 SPM 状态监控与数据表格视图。集成 SPM 6.0 监督层/5.5 MVU 与 8.1 数据表写入：
 
 - 🔍 **自动获取系统数据**：优先 SPM 6.0 监督层 → 5.5 监督层 → MVU/降级
-- 📊 **面板 UI**：概览、数据记录（表格）、历史趋势、性能、主题、设置
+- 📊 **面板 UI**：概览、角色视图、数据记录（表格）、诊断自检、设置
 - 📋 **表格系统**：搜索/排序/分页/导入/导出，优先读取 `spm_system.table_data.*`
 - 💾 **自动写入 8.1 数据表**：新数据可自动追加到 `spm_system.table_data.<index>`（可在设置中关闭）
+- 🏥 **系统健康检查**：完整的系统状态诊断和验证功能
+- 🔧 **故障排除**：智能诊断工具，自动生成优化建议
 
 ## 🚀 安装
 
