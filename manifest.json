@@ -1,0 +1,11 @@
+{
+  "display_name": "SPM Status Monitor",
+  "loading_order": 1,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "author": "tian2418671-sys",
+  "version": "8.3.0",
+  "homePage": "https://github.com/tian2418671-sys/SMPZTL",
+  "auto_update": true
+}
