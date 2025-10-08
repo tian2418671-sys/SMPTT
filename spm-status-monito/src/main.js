@@ -14,16 +14,18 @@
   };
   console.log('🚀 [SPM Status Monitor] 数据表格版 V8.3 开始加载...');
   console.log('📋 [SPM Status Monitor] 等待SPM 5.5 MVU化系统就绪...');
-
   // 核心配置 - 集成版
   const CONFIG = {
     version: '8.3.0',
     name: 'SPM状态监控-数据表格版',
-    dependsOn: 'SPM 5.5 MVU化系统', // 明确依赖关系
+    dependsOn: 'SPM 5.5 MVU化系统',
     debug: true,
     updateInterval: 30000,
     maxRetries: 5,
-    cacheTimeout: 15000,
+    cacheTimeout: 30000,
+    // 多层级数据源优先级（除显式优先尝试的 SPM6 / SPM55 外的降级顺序）
+    // 按报告：传统监督层API -> MVU存储数据 -> 降级模式
+    dataSources: ['supervisor', 'mvu', 'fallback'],
     themes: {
       cyberpunk: {
         name: '赛博朋克',
@@ -59,7 +61,6 @@
       panelHeight: 650,
     },
   };
-
   // 简单 HTML 转义，避免直接 innerHTML 注入（最小化保护）
   function escapeHtml(str) {
     if (str === null || str === undefined) return '';
@@ -216,7 +217,9 @@
     // ===== SPM 6.0 监督层（正式完整版）检测 =====
     hasSPM6Supervisor() {
       try {
-        return !!(window.SPMSupervisor && typeof window.SPMSupervisor.getData === 'function');
+        // 兼容两种命名：SPM6Supervisor（报告规范）与 SPMSupervisor（历史实现）
+        const sup = window.SPM6Supervisor || window.SPMSupervisor;
+        return !!(sup && typeof sup.getData === 'function');
       } catch {
         return false;
       }
@@ -232,7 +235,9 @@
     }
 
     getSPM6Interface() {
-      return this.hasSPM6Supervisor() ? window.SPMSupervisor : null;
+      if (!this.hasSPM6Supervisor()) return null;
+      // 优先返回报告定义的 SPM6Supervisor
+      return window.SPM6Supervisor || window.SPMSupervisor || null;
     }
   }
 
@@ -246,6 +251,8 @@
     getDefaultConfig() {
       return {
         updateInterval: CONFIG.updateInterval || 30000,
+        // 优先用于事件驱动不可用时的自动刷新（报告建议）
+        autoSyncInterval: 60000,
         position: 'bottom-right',
         theme: 'cyberpunk',
         autoUpdate: true,
@@ -289,6 +296,8 @@
         directMVUSyncWindow: 50,
         // 新增：持久化趋势样本（健康/响应/内存）
         persistTrends: false,
+        // 可选：配置层的数据源顺序（默认沿用全局）
+        dataSources: Array.isArray(CONFIG.dataSources) ? [...CONFIG.dataSources] : ['supervisor', 'mvu', 'fallback'],
       };
     }
     loadConfig() {
@@ -314,11 +323,20 @@
       this.config[key] = value;
       this.saveConfig();
     }
-    addObserver(cb) {
-      this.observers.push(cb);
+    addObserver(fn) {
+      if (typeof fn === 'function') this.observers.push(fn);
     }
-    notifyObservers(event, data) {
-      this.observers.forEach(fn => fn(event, data));
+    removeObserver(fn) {
+      this.observers = this.observers.filter(cb => cb !== fn);
+    }
+    notifyObservers(event, payload) {
+      this.observers.forEach(cb => {
+        try {
+          cb(event, payload);
+        } catch (e) {
+          console.warn('[ConfigManager] 通知观察者失败:', e);
+        }
+      });
     }
   }
 
@@ -330,7 +348,6 @@
       this.performanceMetrics = {
         renderTime: 0,
         dataFetchTime: 0,
-        memoryUsage: 0,
       };
     }
 
@@ -346,15 +363,14 @@
 
     throttle(func, delay, key = 'default') {
       return (...args) => {
-        if (!this.throttleTimers.has(key)) {
-          func.apply(this, args);
-          this.throttleTimers.set(
-            key,
-            setTimeout(() => {
-              this.throttleTimers.delete(key);
-            }, delay),
-          );
-        }
+        if (this.throttleTimers.has(key)) return;
+        func.apply(this, args);
+        this.throttleTimers.set(
+          key,
+          setTimeout(() => {
+            this.throttleTimers.delete(key);
+          }, delay),
+        );
       };
     }
 
@@ -603,11 +619,18 @@
       this.config = configManager;
       this.dependencyChecker = dependencyChecker;
       this.cache = new AdvancedCacheManager();
-      this.dataSources = CONFIG.dataSources;
+      // 降级顺序优先取用户配置，否则使用全局默认
+      this.dataSources = Array.isArray(this.config.get('dataSources'))
+        ? [...this.config.get('dataSources')]
+        : Array.isArray(CONFIG.dataSources)
+        ? [...CONFIG.dataSources]
+        : ['supervisor', 'mvu', 'fallback'];
       this.currentSource = 'unknown';
       this.retryCount = 0;
       this.dataHistory = [];
       this.maxHistorySize = 20;
+      // 数据源插件表（name->plugin）
+      this._plugins = new Map();
     }
 
     // 清空历史记录（含缓存同步清理）
@@ -648,7 +671,7 @@
           if (spm6Data && this.validateData(spm6Data)) {
             this.currentSource = 'spm6_supervisor';
             this.retryCount = 0;
-            this.cache.setWithTTL('systemData', spm6Data, this.config.get('cacheTimeout'));
+            this.cache.setWithTTL('systemData', spm6Data, this.config.get('cacheTimeout') || 30000);
             this.addToHistory(spm6Data);
             // 新增：根据配置尝试写入 MVU 表格
             try {
@@ -718,6 +741,29 @@
 
       this.retryCount++;
       return this.getFallbackData();
+    }
+
+    // ===== 数据源插件机制 =====
+    // 插件接口约定：{ name, priority, isAvailable():boolean|Promise, getData():Promise<SystemData> }
+    registerDataSourcePlugin(plugin) {
+      try {
+        if (!plugin || !plugin.name || typeof plugin.getData !== 'function') {
+          throw new Error('无效的数据源插件');
+        }
+        this._plugins.set(plugin.name, plugin);
+        return true;
+      } catch (e) {
+        console.warn('[DataManager] 注册数据源插件失败:', e);
+        return false;
+      }
+    }
+
+    unregisterDataSourcePlugin(name) {
+      return this._plugins.delete(name);
+    }
+
+    listDataSourcePlugins() {
+      return Array.from(this._plugins.keys());
     }
 
     // 诊断辅助：按角色去重 MVU 表（保留最新）
@@ -1217,6 +1263,21 @@
     }
 
     async getDataFromSource(source) {
+      // 先尝试插件
+      const plug = this._plugins.get(source);
+      if (plug) {
+        try {
+          if (typeof plug.isAvailable === 'function') {
+            const ok = await Promise.resolve(plug.isAvailable());
+            if (!ok) throw new Error('插件数据源不可用');
+          }
+          const res = await plug.getData();
+          if (res) return res;
+        } catch (e) {
+          console.warn(`[DataManager] 插件数据源 ${source} 失败:`, e?.message || e);
+        }
+      }
+      // 回退到内置数据源
       switch (source) {
         case 'supervisor':
           return await this.getSupervisorData();
@@ -1387,13 +1448,14 @@
           }
           const variables = window.TavernHelper._bind._getAllVariables();
           if (variables && typeof variables === 'object') {
-            return this.processSupervisorData(variables);
+            // 统一走 SPM55 数据结构处理
+            return this.processSPM55Data(variables);
           } else {
             throw new Error('监督层API返回数据格式错误');
           }
         } catch (error) {
-          console.warn('[DataManager] 监督层API调用失败:', error.message);
-          throw new Error(`监督层API调用失败: ${error.message}`);
+          console.warn('[DataManager] 监督层API调用失败:', error?.message || error);
+          throw new Error(`监督层API调用失败: ${error?.message || error}`);
         }
       }
       throw new Error('监督层API (_bind._getAllVariables) 不可用');
@@ -1567,12 +1629,12 @@
 
     // 将 MVU 表格行映射为统一的记录结构，便于表格复用现有渲染逻辑
     mapMVURowToRecord(row, i, tableIndex) {
-      const pick = (...cands) => cands.find(x => x !== undefined && x !== null && x !== '') ?? 'N/A';
+      const pick = (...cands) => cands.find(x => x !== undefined && x !== null && x !== '') ?? '';
       const ts = pick(row.timestamp, row.time, row.时间, row['timestamp']);
       const persona = pick(row.persona, row.人格, row.persona_type, row['persona']);
       const character = pick(row.character, row.char, row.角色, row['character']);
       const technique = pick(row.technique, row.技巧, row['technique']);
-      const exp = pick(row.experience, row.exp, row.经验, row['exp']);
+      const exp = pick(row.experience, row.exp, row.经验, row['experience']);
       // 新增：共鸣字段兼容
       const resonance = pick(row.resonance, row.res, row['共鸣']);
       return {
@@ -1583,11 +1645,11 @@
         source: 'mvu_table',
         timestamp: ts || new Date().toISOString(),
         data: {
-          interaction: { currentCharacter: character },
-          persona: { currentPersona: persona },
+          interaction: { currentCharacter: character || 'N/A' },
+          persona: { currentPersona: persona || 'N/A' },
           evolution: { experienceTracking: { total_exp: Number(exp) || 0 } },
-          technique: { currentTechnique: technique },
-          resonance: typeof resonance === 'number' ? resonance : Number(resonance) || resonance || null,
+          technique: { currentTechnique: technique || 'N/A' },
+          resonance: typeof resonance === 'number' ? resonance : Number(resonance) || (resonance ? resonance : null),
         },
         metrics: {},
       };
@@ -2434,6 +2496,8 @@
     }
 
     setupAutoUpdate(interval) {
+      const fallbackInterval =
+        Number(interval || 0) || Number(window.spmStatusMonitor?.configManager?.get('autoSyncInterval') || 60000);
       if (this.updateInterval) clearInterval(this.updateInterval);
 
       // 优先使用酒馆助手事件 - 只在AI回复完成后刷新
@@ -2457,7 +2521,7 @@
         this.updateInterval = setInterval(() => {
           console.log('[EventManager] 定时更新触发（备用模式）');
           this.handleDataChange('scheduledUpdate');
-        }, interval);
+        }, fallbackInterval);
       }
     }
 
@@ -2479,6 +2543,28 @@
 
     destroy() {
       if (this.updateInterval) clearInterval(this.updateInterval);
+    }
+
+    // 事件系统包装：on/off/emit（报告建议）
+    on(event, callback) {
+      try {
+        const handler = e => callback?.(e?.detail);
+        this.eventBus.addEventListener(event, handler);
+        return handler; // 返回引用便于 off
+      } catch {}
+      return null;
+    }
+
+    off(event, handler) {
+      try {
+        this.eventBus.removeEventListener(event, handler);
+      } catch {}
+    }
+
+    emit(event, detail) {
+      try {
+        this.eventBus.dispatchEvent(new CustomEvent(event, { detail }));
+      } catch {}
     }
   }
 
@@ -2504,6 +2590,37 @@
       this._drawerEl = null;
       this._drawerOpen = false;
       this._drawerCtx = null; // { mode: 'create'|'edit'|'copy', recordId?, defaults }
+      // 活动筛选（概览-实时数据监控）
+      try {
+        this._activityFilter = localStorage.getItem('spm.activity.filter') || 'all'; // all|persona|technique|evolution|system|warn|error|info
+      } catch {
+        this._activityFilter = 'all';
+      }
+      try {
+        const m = Number(localStorage.getItem('spm.activity.minutes'));
+        this._activityMinutes = isFinite(m) && m > 0 ? m : 10; // 10|30|60
+      } catch {
+        this._activityMinutes = 10;
+      }
+      // 活动搜索关键词与“仅含详情”过滤
+      try {
+        this._activitySearch = localStorage.getItem('spm.activity.search') || '';
+      } catch {
+        this._activitySearch = '';
+      }
+      try {
+        this._activityDetailsOnly = localStorage.getItem('spm.activity.detailsOnly') === '1';
+      } catch {
+        this._activityDetailsOnly = false;
+      }
+      try {
+        this._activityShowAll = localStorage.getItem('spm.activity.showAll') === '1';
+      } catch {
+        this._activityShowAll = false;
+      }
+      // ECharts 实例管理
+      this._echartsPromise = null;
+      this._charts = new Map();
     }
 
     async init() {
@@ -2632,6 +2749,12 @@
 .spm-form-row label { font-size: 13px; opacity: .9; }
 .spm-form-row input, .spm-form-row select, .spm-form-row textarea { padding: 6px 8px; border-radius: 8px; border:1px solid var(--spm-border); background: transparent; color: var(--spm-text); }
 .spm-drawer-actions { display:flex; gap:8px; justify-content:flex-end; margin-top: 8px; }
+/* 数据源提示条 */
+.spm-hint { display:flex; align-items:flex-start; justify-content:space-between; gap:10px; padding:10px 12px; border-radius:10px; border:1px dashed var(--spm-border); background: rgba(245,158,11,0.08); color: var(--spm-text); margin: 8px 0 4px; }
+.spm-hint .msg { flex:1; }
+.spm-hint .msg .sub { opacity:.85; font-size:12px; margin-top:4px; }
+.spm-hint .ops { display:flex; gap:6px; }
+.spm-hint .meta { display:flex; gap:10px; opacity:.8; font-size:12px; margin-top:4px; }
 `;
       document.head.appendChild(style);
     }
@@ -3701,6 +3824,8 @@
       container.innerHTML = `
           <div style="display:flex; gap:8px; flex-wrap:wrap; margin-bottom:8px;">
             <button id="spm-diag-refresh" class="spm-tab">刷新诊断</button>
+            <button id="spm-diag-system-health" class="spm-tab">系统健康检查</button>
+            <button id="spm-diag-verify-system" class="spm-tab">系统验证</button>
             <button id="spm-diag-rebuild-summary" class="spm-tab">重建摘要</button>
             <button id="spm-diag-dedupe-mvu" class="spm-tab">去重MVU（按角色保留最新）</button>
             <button id="spm-diag-clear-history" class="spm-tab">清空历史</button>
@@ -3718,6 +3843,26 @@
       container
         .querySelector('#spm-diag-refresh')
         ?.addEventListener('click', () => this.renderDiagnosticsView(container));
+
+      // 新增：系统健康检查
+      container.querySelector('#spm-diag-system-health')?.addEventListener('click', async () => {
+        try {
+          const healthReport = await this.performSystemHealthCheck();
+          this.showSystemHealthDialog(healthReport);
+        } catch (e) {
+          alert(`健康检查失败: ${e.message}`);
+        }
+      });
+
+      // 新增：系统验证
+      container.querySelector('#spm-diag-verify-system')?.addEventListener('click', async () => {
+        try {
+          const verifyReport = await this.performSystemVerification();
+          this.showSystemVerificationDialog(verifyReport);
+        } catch (e) {
+          alert(`系统验证失败: ${e.message}`);
+        }
+      });
       container.querySelector('#spm-diag-rebuild-summary')?.addEventListener('click', async () => {
         const res = await this.dataManager.rebuildContextSummary();
         alert(res.ok ? '摘要已重建' : `失败：${res.error || 'unknown'}`);
@@ -3809,6 +3954,13 @@
           }
         };
 
+        // 数据源状态评估：帮助定位“完全没有效果”的环境原因
+        const dep = this.dataManager?.dependencyChecker;
+        const spm55Ready = !!dep?.isSPM55Ready?.();
+        const spm6Ready = !!dep?.hasSPM6Supervisor?.();
+        const dataSafe = !!dep?.isSupervisorDataSafe?.();
+        const showDataSourceHint = !(spm55Ready || spm6Ready) || !dataSafe;
+
         // MVU 核心与监控
         const status = getVar('spm_system.status') || 'unknown';
         const systemActive = String(status).toLowerCase() === 'active' || status === '运行中';
@@ -3848,7 +4000,36 @@
         const alerts = Array.isArray(evoState?.alerts) ? evoState.alerts : [];
 
         // 活动
-        const activities = this.getRecentActivities() || [];
+        // 活动（应用类型筛选与时间窗口）
+        const rawActivities = (this.getRecentActivities() || []).map(a => this.normalizeActivity(a));
+        const windowMin = this._activityMinutes || 10;
+        const cutoffTs = Date.now() - windowMin * 60_000;
+        const windowActivities = rawActivities.filter(a => {
+          const t = typeof a?.timestamp === 'number' ? a.timestamp : Date.parse(a?.timestamp);
+          return isFinite(t) && t >= cutoffTs;
+        });
+        // 统计类型计数
+        const typeOrder = ['persona', 'technique', 'evolution', 'system', 'warn', 'error', 'info'];
+        const typeCounts = { all: windowActivities.length };
+        for (const t of typeOrder) typeCounts[t] = 0;
+        windowActivities.forEach(a => {
+          const t = (a?.type || '').toLowerCase();
+          if (t && typeCounts.hasOwnProperty(t)) typeCounts[t]++;
+        });
+        // 应用类型过滤、关键词、仅含详情
+        let activities = this.filterActivities(windowActivities, this._activityFilter);
+        const q = (this._activitySearch || '').trim().toLowerCase();
+        if (q) {
+          activities = activities.filter(a => {
+            const s = `${a.type || ''} ${a.description || ''} ${a.details || ''}`.toLowerCase();
+            return s.includes(q);
+          });
+        }
+        if (this._activityDetailsOnly) {
+          activities = activities.filter(a => a && a.details && String(a.details).trim().length > 0);
+        }
+        const showAll = !!this._activityShowAll;
+        const displayList = showAll ? activities.slice(0, 100) : activities.slice(0, 8);
 
         // 权重Top5
         const weightsArray = Object.entries(personaWeights)
@@ -3865,14 +4046,96 @@
         }));
         techArray.sort((a, b) => (b.prof ?? 0) - (a.prof ?? 0));
         const topTechList = techArray.slice(0, 6);
+        const topTechListHtml = topTechList
+          .map(t => {
+            const p = Number(t.prof) || 0;
+            const lvl = p >= 70 ? 'lvl-high' : p >= 40 ? 'lvl-mid' : 'lvl-low';
+            const payload = JSON.stringify({ technique: t.name });
+            return `<span class="spm-tech-pill ${lvl}" title="使用 ${escapeHtml(
+              String(t.usage),
+            )} 次" data-action="switch-technique" data-payload='${payload}'>${escapeHtml(
+              t.name,
+            )} · ${this.formatPercent(t.prof)}</span>`;
+          })
+          .join('');
 
         const statusPill = systemActive ? '🟢 活跃' : '🟡 待机';
+
+        // 数据完整性（粗略）：关键字段非空比例
+        const dataIntegrity = this.computeDataIntegrity({
+          status,
+          sysVersion,
+          uptime,
+          responseTime,
+          memoryUsage,
+          health,
+          currentPersona,
+          personaWeights,
+          currentTechnique,
+          techProf,
+          techSuccess,
+          evoStage,
+          evoProgress,
+        });
+
+        // 使用统计（从桥接摘要 counters 读取）
+        let usageStatsHtml = '';
+        let avgSessionHtml = '';
+        try {
+          const summary = JSON.parse(localStorage.getItem('spm_context.summary') || 'null');
+          const personaCount = summary?.counters?.personaCount || {};
+          const techniqueCount = summary?.counters?.techniqueCount || {};
+          const avgSessionMin = summary?.avg_session_minutes;
+          if (avgSessionMin != null && isFinite(Number(avgSessionMin))) {
+            avgSessionHtml = `<div>• 平均会话时长: ${escapeHtml(String(Math.round(Number(avgSessionMin))))} 分钟</div>`;
+          }
+          const top = obj =>
+            Object.entries(obj)
+              .sort((a, b) => b[1] - a[1])
+              .slice(0, 3);
+          const topPersona = top(personaCount);
+          const topTech = top(techniqueCount);
+          const line = (k, v) => `<div>• ${escapeHtml(k)} (${escapeHtml(String(v))}次)</div>`;
+          usageStatsHtml = `
+            <div class="spm-section-sub">使用统计</div>
+            <div class="spm-list small">
+              <div><span class="spm-chip">最常用人格</span></div>
+              ${
+                topPersona.length
+                  ? topPersona.map(([k, v]) => line(k, v)).join('')
+                  : '<div class="spm-muted">暂无</div>'
+              }
+              <div style="margin-top:6px"><span class="spm-chip">最常用技巧</span></div>
+              ${topTech.length ? topTech.map(([k, v]) => line(k, v)).join('') : '<div class="spm-muted">暂无</div>'}
+            </div>`;
+        } catch {}
 
         container.innerHTML = `
           <div class="spm-overview-header">
             <div class="spm-title">🎯 SPM 5.5 MVU化系统控制面板 <small>v${escapeHtml(sysVersion)}</small></div>
             <div class="spm-status-pill ${systemActive ? 'ok' : 'warn'}">${statusPill}</div>
           </div>
+
+          ${
+            showDataSourceHint
+              ? `<div class="spm-hint spm-hint-warn" role="status">
+                  <div class="msg">
+                    <b>数据源未就绪</b>：未检测到稳定的 SPM6/5.5 监督层变量，或当前未选择角色/不在会话中。
+                    <div class="sub">建议：先在 SillyTavern 中选择一个角色并进入对话；或点击下方按钮快速注入测试数据预览 UI。</div>
+                  </div>
+                  <div class="ops">
+                    <button class="spm-tab" data-action="inject-mock">注入测试数据</button>
+                    <button class="spm-tab" data-action="open-diagnostics">打开诊断</button>
+                    <button class="spm-tab" data-action="refresh-now">刷新</button>
+                  </div>
+                  <div class="meta">
+                    <span>SPM6: ${spm6Ready ? '可用' : '不可用'}</span>
+                    <span>SPM5.5: ${spm55Ready ? '可用' : '不可用'}</span>
+                    <span>会话/角色: ${dataSafe ? '已检测' : '未检测'}</span>
+                  </div>
+                </div>`
+              : ''
+          }
 
           <div class="spm-overview-grid">
             <div class="spm-card persona">
@@ -3885,11 +4148,25 @@
               <div class="spm-list small">
                 <div>• 激活次数: ${escapeHtml(personaActivation ?? '—')} 次</div>
                 <div>• 最后切换: ${escapeHtml(this.formatRelativeTime(personaLastSwitch))}</div>
+                <div>• 当前使用时长: ${(() => {
+                  try {
+                    const t = typeof personaLastSwitch === 'number' ? personaLastSwitch : Date.parse(personaLastSwitch);
+                    if (!t) return '—';
+                    const d = Date.now() - t;
+                    if (d < 60_000) return `${Math.max(1, Math.floor(d / 1000))}秒`;
+                    if (d < 3_600_000) return `${Math.floor(d / 60_000)}分钟`;
+                    if (d < 86_400_000) return `${Math.floor(d / 3_600_000)}小时`;
+                    return `${Math.floor(d / 86_400_000)}天`;
+                  } catch {
+                    return '—';
+                  }
+                })()}</div>
               </div>
               <div class="spm-actions">
                 <button class="spm-btn" data-action="switch-persona" data-payload='{"persona":"成熟系"}'>切换到成熟系</button>
                 <button class="spm-btn ghost" data-action="open-persona-mix">人格混合</button>
                 <button class="spm-btn ghost" data-action="view-persona-history">查看历史</button>
+                <button class="spm-btn ghost" data-action="persona-weights-reset">重置权重</button>
               </div>
             </div>
 
@@ -3904,19 +4181,12 @@
                 <div>• 最后使用: ${escapeHtml(this.formatRelativeTime(techLastUsed))}</div>
               </div>
               <div class="spm-section-sub">技巧库(Top)</div>
-              <div class="spm-tech-list">
-                ${topTechList
-                  .map(
-                    t =>
-                      `<span class="spm-tech-pill" title="使用 ${escapeHtml(String(t.usage))} 次">${escapeHtml(
-                        t.name,
-                      )} · ${this.formatPercent(t.prof)}</span>`,
-                  )
-                  .join('')}
-              </div>
+              <div class="spm-tech-list">${topTechListHtml}</div>
               <div class="spm-actions">
                 <button class="spm-btn" data-action="use-technique" data-payload='{"technique":"玉手之艺"}'>使用玉手之艺</button>
                 <button class="spm-btn ghost" data-action="show-tech-performance">技巧表现</button>
+                <button class="spm-btn ghost" data-action="view-tech-detail">查看详情</button>
+                <button class="spm-btn ghost" data-action="reset-technique">重置数据</button>
               </div>
             </div>
 
@@ -3933,12 +4203,44 @@
               </div>
               ${
                 evoPath
-                  ? `<div class="spm-section-sub">演化路径</div><div class="spm-path">${escapeHtml(evoPath)}</div>`
+                  ? `<div class="spm-section-sub">演化路径</div><div class="spm-path">${this.renderEvoPath(
+                      String(evoPath || ''),
+                      String(evoStage || ''),
+                    )}</div>`
                   : ''
               }
+              ${(() => {
+                try {
+                  const req = getVar('evolution_system.stage_requirements');
+                  if (req && typeof req === 'object') {
+                    const rows = Object.entries(req)
+                      .map(([k, v]) => {
+                        let line = '';
+                        if (v && typeof v === 'object') {
+                          const cur = v.current ?? v.cur ?? v.value ?? (Array.isArray(v) ? v[0] : undefined);
+                          const reqd = v.required ?? v.req ?? v.target ?? (Array.isArray(v) ? v[1] : undefined);
+                          if (cur != null || reqd != null) {
+                            line = `${escapeHtml(String(k))}: ${escapeHtml(String(cur ?? '—'))}/${escapeHtml(
+                              String(reqd ?? '—'),
+                            )}`;
+                          }
+                        }
+                        if (!line) {
+                          line = `${escapeHtml(String(k))}: ${escapeHtml(String(v))}`;
+                        }
+                        return `<div>• ${line}</div>`;
+                      })
+                      .join('');
+                    return `<div class="spm-section-sub">阶段要求</div><div class="spm-list small">${rows}</div>`;
+                  }
+                } catch {}
+                return '';
+              })()}
               <div class="spm-actions">
                 <button class="spm-btn" data-action="accelerate-evolution">加速演化</button>
                 <button class="spm-btn ghost" data-action="set-evolution-direction">设置方向</button>
+                <button class="spm-btn ghost" data-action="view-evo-history">查看历史</button>
+                <button class="spm-btn ghost" data-action="reset-evolution">重置演化</button>
               </div>
             </div>
 
@@ -3949,7 +4251,12 @@
                 <div>• 响应时间: ${responseTime != null ? `${responseTime}s` : '—'}</div>
                 <div>• 内存使用: ${memoryUsage != null ? `${memoryUsage}MB` : '—'}</div>
                 <div>• 系统健康度: ${health != null ? `${health}%` : '—'}</div>
+                <div>• 总交互次数: ${escapeHtml(totalInteractions)}</div>
+                <div>• 总经验值: ${escapeHtml(totalExp)}</div>
+                ${avgSessionHtml}
+                <div>• 数据完整性: ${this.formatPercent(dataIntegrity)}</div>
               </div>
+              ${usageStatsHtml}
               <div class="spm-stat-viz">
                 <div class="spm-health" id="spm-health-gauge"></div>
                 <svg class="spm-spark" id="spm-health-spark" viewBox="0 0 160 40" preserveAspectRatio="none"></svg>
@@ -3966,10 +4273,24 @@
                   <span class="unit">MB</span>
                 </div>
               </div>
+              <div class="spm-section-sub">趋势分析</div>
+              <div class="spm-list small">
+                <div>• 活跃度: ${escapeHtml(
+                  this.computeTrendDirection(this._healthTrend, { window: 5 }).arrow,
+                )} ${escapeHtml(this.computeTrendDirection(this._healthTrend, { window: 5 }).label)}</div>
+                <div>• 演化速度: ${escapeHtml(
+                  this.computeTrendDirection(this._evoTrend, { window: 5 }).arrow,
+                )} ${escapeHtml(this.computeTrendDirection(this._evoTrend, { window: 5 }).label)}</div>
+                <div>• 技巧提升: ${escapeHtml(
+                  this.computeTrendDirection(this._techProfTrend, { window: 5 }).arrow,
+                )} ${escapeHtml(this.computeTrendDirection(this._techProfTrend, { window: 5 }).label)}</div>
+              </div>
               <div class="spm-actions">
+                <button class="spm-btn ghost" data-action="view-stats-detail">查看详情</button>
                 <button class="spm-btn ghost" data-action="export-report">详细报告</button>
                 <button class="spm-btn ghost" data-action="export-data">导出数据</button>
                 <button class="spm-btn ghost" data-action="run-diagnostics">系统诊断</button>
+                <button class="spm-btn ghost" data-action="performance-optimize">性能优化</button>
               </div>
             </div>
           </div>
@@ -3993,7 +4314,9 @@
                   m => `
                 <div class="spm-ctrl-item" data-action="${m.action}">
                   <div class="name">${escapeHtml(m.name)}</div>
-                  <div class="state">${escapeHtml(m.state)}</div>
+                  <div class="state"><span class="spm-status-dot" data-role="${escapeHtml(
+                    m.action,
+                  )}"></span>${escapeHtml(m.state)}</div>
                 </div>`,
                 )
                 .join('')}
@@ -4002,21 +4325,97 @@
 
           <div class="spm-section">
             <div class="spm-section-title">📈 实时数据监控</div>
+            <div class="spm-activity-toolbar">
+              <div class="left">
+                <span class="spm-chip">时间窗口</span>
+                <button class="spm-tab ${
+                  windowMin === 10 ? 'is-active' : ''
+                }" data-action="activity-window" data-minutes="10">10分钟</button>
+                <button class="spm-tab ${
+                  windowMin === 30 ? 'is-active' : ''
+                }" data-action="activity-window" data-minutes="30">30分钟</button>
+                <button class="spm-tab ${
+                  windowMin === 60 ? 'is-active' : ''
+                }" data-action="activity-window" data-minutes="60">60分钟</button>
+              </div>
+              <div class="right">
+                <span class="spm-chip">类型</span>
+                ${['all', 'persona', 'technique', 'evolution', 'system', 'warn', 'error', 'info']
+                  .map(t => {
+                    const label = t === 'all' ? '全部' : t;
+                    const count = typeCounts[t] ?? 0;
+                    return `<button class="spm-tab ${this._activityFilter === t ? 'is-active' : ''}"
+                              data-action="activity-filter" data-type="${t}">${label}
+                              <span class="spm-badge">${count}</span></button>`;
+                  })
+                  .join('')}
+                <span class="spm-chip" style="margin-left:8px">筛选</span>
+                <input type="text" id="spm-activity-search" placeholder="关键字..." value="${escapeHtml(
+                  this._activitySearch || '',
+                )}" class="spm-input" style="width:140px"/>
+                <label class="spm-toggle"><input type="checkbox" id="spm-activity-detailsOnly" ${
+                  this._activityDetailsOnly ? 'checked' : ''
+                }/> 仅含详情</label>
+              </div>
+            </div>
+            <div class="spm-rt-metrics">
+              ${(() => {
+                const getVar = k => this.dataManager?.dependencyChecker?.getSPM55Variable?.(k);
+                const perf = getVar('spm_system.performance') || {};
+                const mon = getVar('system_monitoring') || {};
+                const health = Number(perf.health_score ?? mon.health_score);
+                const resp = Number(perf.avg_response_time ?? mon.response_time);
+                const mem = Number(perf.memory_usage ?? mon.memory_usage);
+                const sync = mon.data_sync_status || getVar('spm_system.data_sync_status') || '—';
+                const act = Number(getVar('spm_system.activity') ?? getVar('spm_system.active_rate') ?? health);
+                const fmt = {
+                  act: isFinite(act) ? Math.max(0, Math.min(100, Math.round(act))) + '%' : '—',
+                  resp: isFinite(resp) ? (resp < 1 ? Math.round(resp * 1000) + 'ms' : resp.toFixed(1) + 's') : '—',
+                  mem: isFinite(mem) ? Math.round(mem) + 'MB' : '—',
+                  sync: String(sync),
+                };
+                return `
+                  <span class="item"><b>活跃度</b> <span>${fmt.act}</span></span>
+                  <span class="item"><b>响应</b> <span>${fmt.resp}</span></span>
+                  <span class="item"><b>内存</b> <span>${fmt.mem}</span></span>
+                  <span class="item"><b>同步</b> <span>${escapeHtml(fmt.sync)}</span></span>
+                `;
+              })()}
+            </div>
+            <div class="spm-muted" style="margin:6px 0">窗口内活动：${typeCounts.all} 条 · 匹配：${
+          activities.length
+        } 条</div>
             <div class="spm-activity-list">
               ${
                 activities.length
-                  ? activities
-                      .slice(0, 8)
-                      .map(
-                        a => `
-                  <div class="spm-activity-item ${a.type || ''}">
+                  ? displayList
+                      .map(a => {
+                        const payload = escapeHtml(JSON.stringify(a));
+                        return `
+                  <div class="spm-activity-item ${this.getActivityClass(
+                    a.type,
+                  )}" data-action="open-activity" data-payload='${payload}'>
+                    <span class="icon">${this.getActivityIcon(a.type)}</span>
                     <span class="ts">${escapeHtml(this.formatRelativeTime(a.timestamp))}</span>
                     <span class="desc">${escapeHtml(a.description || a.type || '')}</span>
                     ${a.details ? `<span class="details">${escapeHtml(a.details)}</span>` : ''}
-                  </div>`,
-                      )
+                  </div>`;
+                      })
                       .join('')
                   : '<div class="spm-empty">暂无活动</div>'
+              }
+            </div>
+            <div class="spm-actions" style="margin-top:8px">
+              <button class="spm-btn" data-action="refresh-now">实时刷新</button>
+              <button class="spm-btn ghost" data-action="toggle-monitoring">${
+                this.eventManager.isPaused ? '恢复监控' : '暂停监控'
+              }</button>
+              ${
+                activities.length > 8
+                  ? `<button class="spm-btn ghost" data-action="activity-toggle-showall">${
+                      showAll ? '收起' : '显示全部'
+                    }</button>`
+                  : ''
               }
             </div>
           </div>
@@ -4060,6 +4459,11 @@
                 <button class="spm-btn" data-action="accelerate-evolution">加速演化</button>
                 <button class="spm-btn ghost" data-action="set-evolution-direction">设置方向</button>
                 <button class="spm-btn ghost" data-action="show-evo-progress">查看进度</button>
+                <button class="spm-btn ghost" data-action="add-experience" data-payload='{"amount":10}'>增加经验+10</button>
+              </div>
+              <div class="grp">
+                <button class="spm-btn ghost" data-action="statistics-analysis">统计分析</button>
+                <button class="spm-btn ghost" data-action="performance-monitor">性能监控</button>
               </div>
             </div>
           </div>
@@ -4109,6 +4513,8 @@
         const muNum = Number(memoryUsage);
         this._respTrend = this._respTrend || [];
         this._memTrend = this._memTrend || [];
+        this._evoTrend = this._evoTrend || [];
+        this._techProfTrend = this._techProfTrend || [];
         if (!Number.isNaN(rtNum)) {
           this._respTrend.push(Math.max(0, rtNum));
           if (this._respTrend.length > 30) this._respTrend.shift();
@@ -4116,6 +4522,16 @@
         if (!Number.isNaN(muNum)) {
           this._memTrend.push(Math.max(0, muNum));
           if (this._memTrend.length > 30) this._memTrend.shift();
+        }
+        const evoPct = this.asPercent(evoProgress);
+        if (typeof evoPct === 'number' && !Number.isNaN(evoPct)) {
+          this._evoTrend.push(Math.max(0, Math.min(100, evoPct)));
+          if (this._evoTrend.length > 30) this._evoTrend.shift();
+        }
+        const tProf = this.asPercent(techProf);
+        if (typeof tProf === 'number' && !Number.isNaN(tProf)) {
+          this._techProfTrend.push(Math.max(0, Math.min(100, tProf)));
+          if (this._techProfTrend.length > 30) this._techProfTrend.shift();
         }
         this.updateSparkline('spm-resp-spark', this._respTrend, Math.max(...this._respTrend, 1), '#22d3ee');
         this.updateSparkline('spm-mem-spark', this._memTrend, Math.max(...this._memTrend, 1), '#f59e0b');
@@ -4127,10 +4543,44 @@
             localStorage.setItem('spm.trend.health', JSON.stringify(cap(this._healthTrend)));
             localStorage.setItem('spm.trend.resp', JSON.stringify(cap(this._respTrend)));
             localStorage.setItem('spm.trend.mem', JSON.stringify(cap(this._memTrend)));
+            // 持久化可选：演化/技巧熟练度趋势（不强制）
+            try {
+              localStorage.setItem('spm.trend.evo', JSON.stringify(cap(this._evoTrend)));
+              localStorage.setItem('spm.trend.tech', JSON.stringify(cap(this._techProfTrend)));
+            } catch {}
           }
         } catch {}
 
+        // 应用折叠状态并绑定折叠交互
+        this.setupCardCollapse(container);
         this.attachOverviewHandlers(container);
+        // 诊断条按钮
+        try {
+          container.querySelector('[data-action="inject-mock"])')?.addEventListener('click', async () => {
+            const res = await this.dataManager.injectMockData(3);
+            if (res?.ok) this.renderOverview(container);
+          });
+          container.querySelector('[data-action="open-diagnostics"])')?.addEventListener('click', () => {
+            this.switchView('diagnostics');
+          });
+        } catch {}
+        // 图表/仪表可点击打开统计详情
+        try {
+          ['spm-health-gauge', 'spm-health-spark', 'spm-resp-spark', 'spm-mem-spark'].forEach(id => {
+            const el = container.querySelector('#' + id);
+            if (el) el.addEventListener('click', () => this.openStatsDetailDialog(), { passive: true });
+          });
+        } catch {}
+
+        // 更新功能卡片标题上的状态点
+        try {
+          this.updateControlCenterStatusDots(container);
+        } catch {}
+
+        // 更新控制中心网格项目的状态点
+        try {
+          this.updateControlGridStatus(container);
+        } catch {}
       } catch (e) {
         console.error('[SPM Overview] 渲染失败:', e);
         container.innerHTML = '<div class="spm-empty">概览渲染失败</div>';
@@ -4151,22 +4601,43 @@
         .spm-status-pill.warn{background:rgba(245,158,11,.12);border-color:rgba(245,158,11,.35)}
 
         .spm-overview-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(260px,1fr));gap:12px;margin-bottom:12px}
-        .spm-card{background:var(--spm-card-bg,rgba(255,255,255,.05));border:1px solid var(--spm-border,rgba(255,255,255,.12));border-radius:12px;padding:12px;box-shadow:0 2px 12px rgba(0,0,0,.12);transition:transform .15s ease, box-shadow .2s}
-        .spm-card:hover{transform:translateY(-2px);box-shadow:0 6px 18px rgba(0,0,0,.18)}
+  .spm-card{background:var(--spm-card-bg,rgba(255,255,255,.05));border:1px solid var(--spm-border,rgba(255,255,255,.12));border-radius:12px;padding:12px;box-shadow:0 2px 12px rgba(0,0,0,.12);transition:transform .15s ease, box-shadow .2s}
+  .spm-card:hover{transform:translateY(-2px);box-shadow:0 6px 18px rgba(0,0,0,.18)}
+  .spm-card.persona{background:linear-gradient(135deg, rgba(30,58,138,.18), rgba(59,130,246,.12)), var(--spm-card-bg,rgba(255,255,255,.05));}
+  .spm-card.persona:hover{box-shadow:0 6px 18px rgba(59,130,246,.25)}
+  .spm-card.technique{background:linear-gradient(135deg, rgba(124,58,237,.18), rgba(168,85,247,.12)), var(--spm-card-bg,rgba(255,255,255,.05));}
+  .spm-card.technique:hover{box-shadow:0 6px 18px rgba(168,85,247,.25)}
+  .spm-card.evolution{background:linear-gradient(135deg, rgba(5,150,105,.18), rgba(16,185,129,.12)), var(--spm-card-bg,rgba(255,255,255,.05));}
+  .spm-card.evolution:hover{box-shadow:0 6px 18px rgba(16,185,129,.25)}
+  .spm-card.stats{background:linear-gradient(135deg, rgba(234,88,12,.18), rgba(249,115,22,.12)), var(--spm-card-bg,rgba(255,255,255,.05));}
+  .spm-card.stats:hover{box-shadow:0 6px 18px rgba(249,115,22,.25)}
         .spm-card-title{font-weight:600;margin-bottom:8px}
+  .spm-card-title{cursor:pointer;position:relative;padding-right:18px}
+  .spm-card-title::after{content:'▾';position:absolute;right:0;opacity:.6}
+  .spm-card.collapsed .spm-card-title::after{content:'▸'}
+  .spm-card.collapsed > :not(.spm-card-title){display:none}
         .spm-kv{display:flex;align-items:center;justify-content:space-between;margin:4px 0 8px}
         .spm-section-sub{opacity:.8;font-size:12px;margin:6px 0}
         .spm-bars .bar{margin:6px 0}
         .spm-bars .bar .lbl{display:flex;align-items:center;justify-content:space-between;font-size:12px;margin-bottom:3px;opacity:.85}
         .spm-bars .bar .track{height:8px;background:rgba(255,255,255,.08);border-radius:999px;overflow:hidden}
-        .spm-bars .bar .fill{height:100%;background:linear-gradient(90deg,#22d3ee,#a78bfa);}
+  .spm-bars .bar .fill{height:100%;background:linear-gradient(90deg,#22d3ee,#a78bfa);transition:width .3s ease}
         .spm-actions{display:flex;flex-wrap:wrap;gap:6px;margin-top:10px}
         .spm-btn{background:linear-gradient(135deg,#667eea 0%, #764ba2 100%);border:none;color:#fff;padding:6px 10px;border-radius:8px;font-size:12px;cursor:pointer}
         .spm-btn.ghost{background:transparent;color:inherit;border:1px solid var(--spm-border,rgba(255,255,255,.2))}
         .spm-list.small{font-size:12px;opacity:.9;display:grid;gap:3px}
         .spm-path{font-size:12px;opacity:.9}
         .spm-tech-list{display:flex;flex-wrap:wrap;gap:6px}
-        .spm-tech-pill{border:1px solid var(--spm-border,rgba(255,255,255,.18));border-radius:999px;padding:3px 8px;font-size:12px;opacity:.9}
+  .spm-tech-pill{border:1px solid var(--spm-border,rgba(255,255,255,.18));border-radius:999px;padding:3px 8px;font-size:12px;opacity:.9;cursor:pointer}
+  .spm-tech-pill:hover{background:rgba(255,255,255,.06)}
+  .spm-chip{display:inline-block;border:1px solid var(--spm-border,rgba(255,255,255,.18));border-radius:999px;padding:2px 8px;font-size:12px;opacity:.9}
+  .spm-tech-pill.lvl-high{border-color:rgba(16,185,129,.5);background:rgba(16,185,129,.12)}
+  .spm-tech-pill.lvl-mid{border-color:rgba(245,158,11,.5);background:rgba(245,158,11,.12)}
+  .spm-tech-pill.lvl-low{border-color:rgba(239,68,68,.5);background:rgba(239,68,68,.12)}
+  .spm-tech-pill.lvl-high::before,.spm-tech-pill.lvl-mid::before,.spm-tech-pill.lvl-low::before{content:'';display:inline-block;width:6px;height:6px;border-radius:50%;margin-right:6px;vertical-align:baseline}
+  .spm-tech-pill.lvl-high::before{background:#10b981}
+  .spm-tech-pill.lvl-mid::before{background:#f59e0b}
+  .spm-tech-pill.lvl-low::before{background:#ef4444}
 
         .spm-section{margin-top:12px}
         .spm-section-title{font-weight:600;margin-bottom:8px}
@@ -4175,11 +4646,28 @@
         .spm-ctrl-item:hover{background:rgba(255,255,255,.06)}
 
         .spm-activity-list{display:grid;gap:6px}
-        .spm-activity-item{display:flex;gap:8px;align-items:center;border:1px dashed var(--spm-border,rgba(255,255,255,.14));border-radius:8px;padding:6px 8px}
+  .spm-activity-item{display:flex;gap:8px;align-items:center;border:1px dashed var(--spm-border,rgba(255,255,255,.14));border-radius:8px;padding:6px 8px; position:relative}
+  .spm-activity-item{cursor:pointer}
+  .spm-activity-item .icon{width:18px;text-align:center;opacity:.9}
         .spm-activity-item .ts{opacity:.8;font-size:12px;width:80px}
         .spm-activity-item .desc{font-size:13px}
         .spm-activity-item .details{opacity:.8;font-size:12px;margin-left:auto}
         .spm-empty{opacity:.7;padding:12px;border:1px dashed var(--spm-border,rgba(255,255,255,.2));border-radius:10px;text-align:center}
+  .spm-activity-item::before{content:""; position:absolute; left:0; top:0; bottom:0; width:3px; border-top-left-radius:8px; border-bottom-left-radius:8px; opacity:.9}
+  .spm-activity-persona::before{background:#60a5fa}
+  .spm-activity-technique::before{background:#a78bfa}
+  .spm-activity-evolution::before{background:#34d399}
+  .spm-activity-system::before{background:#06b6d4}
+  .spm-activity-warn::before{background:#f59e0b}
+  .spm-activity-error::before{background:#ef4444}
+  .spm-activity-info::before{background:#94a3b8}
+  .spm-activity-toolbar{display:flex; align-items:center; justify-content:space-between; gap:8px; flex-wrap:wrap}
+  .spm-activity-toolbar .left, .spm-activity-toolbar .right{display:flex; align-items:center; gap:6px; flex-wrap:wrap}
+  .spm-badge{display:inline-block; min-width:16px; padding:0 6px; margin-left:6px; border-radius:999px; background:rgba(255,255,255,.08); border:1px solid var(--spm-border,rgba(255,255,255,.18)); font-size:11px}
+  .spm-input{padding:4px 6px; border:1px solid var(--spm-border,rgba(255,255,255,.2)); border-radius:6px; background:var(--spm-surface,transparent); color:var(--spm-text,inherit)}
+  .spm-toggle{display:inline-flex; align-items:center; gap:6px; font-size:12px; opacity:.9}
+  .spm-rt-metrics{display:flex; gap:12px; padding:6px 0; opacity:.9; flex-wrap:wrap}
+  .spm-rt-metrics .item b{opacity:.85;margin-right:4px}
 
         .spm-alerts{display:grid;gap:6px}
         .spm-alert-item{border:1px solid var(--spm-border,rgba(255,255,255,.2));border-left-width:3px;border-radius:8px;padding:8px 10px;background:rgba(245,158,11,.08)}
@@ -4196,6 +4684,32 @@
 
         .spm-quick-groups{display:grid;gap:8px}
         .spm-quick-groups .grp{display:flex;flex-wrap:wrap;gap:8px}
+
+        /* 时间线布局（历史弹窗使用） */
+        .spm-timeline { position: relative; padding-left: 18px; margin: 8px 0; }
+        .spm-timeline::before { content:''; position:absolute; left:6px; top:0; bottom:0; width:2px; background:rgba(255,255,255,0.08); }
+        .spm-tl-group { margin: 10px 0 14px; }
+        .spm-tl-title { font-size: 12px; color:#a0aec0; margin: 4px 0 8px; }
+        .spm-tl-item { position: relative; padding: 8px 8px 8px 10px; background: rgba(255,255,255,0.04); border: 1px solid rgba(255,255,255,0.08); border-radius: 8px; margin: 8px 0 8px 10px; }
+        .spm-tl-item::before { content:''; position:absolute; left:-14px; top:12px; width:10px; height:10px; border-radius:50%; background:#22c55e; box-shadow:0 0 0 2px rgba(34,197,94,0.25); }
+        .spm-tl-item.warn::before { background:#f59e0b; box-shadow:0 0 0 2px rgba(245,158,11,0.25); }
+        .spm-tl-item.err::before { background:#ef4444; box-shadow:0 0 0 2px rgba(239,68,68,0.25); }
+        .spm-tl-time { font-size: 11px; opacity: .75; margin-left:6px; }
+        .spm-tl-type { font-size: 11px; padding:2px 6px; border-radius: 999px; background: rgba(255,255,255,0.06); border:1px solid rgba(255,255,255,0.1); margin-right: 6px; }
+        .spm-tl-desc { font-size: 12px; color:#e5e7eb; }
+
+        /* 活动 SVG 图标尺寸 */
+        .spm-activity-item .icon svg { width: 16px; height: 16px; display:inline-block; vertical-align: -2px; }
+
+        /* 卡片标题状态点 */
+        .spm-status-dot { margin-left: 6px; font-size: 12px; }
+        .spm-status-dot[data-status="green"] { color:#22c55e; }
+        .spm-status-dot[data-status="yellow"] { color:#f59e0b; }
+        .spm-status-dot[data-status="red"] { color:#ef4444; }
+
+        /* 迷你图表容器（ECharts） */
+        .spm-mini-chart { width: 100%; height: 46px; }
+        .spm-gauge { width: 100%; height: 140px; }
       `;
       document.head.appendChild(style);
     }
@@ -4208,6 +4722,30 @@
           <div class="track"><div class="fill" style="width:${p}%"></div></div>
         </div>
       `;
+    }
+
+    // 渲染演化路径：以“A → B → C”形式输入，当前阶段高亮，完成/进行中/未开始用 ✅/🔄/⏳ 标示
+    renderEvoPath(pathStr, currentStage) {
+      try {
+        const parts = String(pathStr || '')
+          .split(/\s*→\s*|\s*>\s*|\s*-?>\s*/)
+          .map(s => s.trim())
+          .filter(Boolean);
+        if (!parts.length) return escapeHtml(pathStr || '');
+        const curIdx = parts.findIndex(p => p === currentStage);
+        const html = parts
+          .map((p, i) => {
+            const state = i < curIdx ? 'done' : i === curIdx ? 'current' : 'todo';
+            const icon = state === 'done' ? '✅' : state === 'current' ? '🔄' : '⏳';
+            return `<span class="spm-chip" data-stage="${escapeHtml(p)}" title="${icon}">${icon} ${escapeHtml(
+              p,
+            )}</span>`;
+          })
+          .join('<span class="spm-muted"> → </span>');
+        return html;
+      } catch {
+        return escapeHtml(pathStr || '');
+      }
     }
 
     renderProgressBlock(percent) {
@@ -4237,6 +4775,22 @@
       return n <= 1 && n >= 0 ? Math.round(n * 100) : Math.round(n);
     }
 
+    // 粗略的数据完整性评估：统计关键项的非空比例（0-100）
+    computeDataIntegrity(obj) {
+      try {
+        const keys = Object.keys(obj || {});
+        if (!keys.length) return 0;
+        let filled = 0;
+        for (const k of keys) {
+          const v = obj[k];
+          if (v !== null && v !== undefined && v !== '' && !(typeof v === 'number' && Number.isNaN(v))) filled++;
+        }
+        return Math.round((filled / keys.length) * 100);
+      } catch {
+        return 0;
+      }
+    }
+
     formatRelativeTime(ts) {
       try {
         if (!ts) return '—';
@@ -4252,6 +4806,36 @@
       }
     }
 
+    // 计算趋势方向：根据最近序列的斜率/增量判断 上升/下降/稳定
+    computeTrendDirection(series = [], { window = 5, epsilon = 0.001 } = {}) {
+      try {
+        const arr = (Array.isArray(series) ? series : []).slice(-window);
+        if (arr.length < 2) return { arrow: '→', label: '稳定' };
+        const first = arr[0];
+        const last = arr[arr.length - 1];
+        const delta = Number(last) - Number(first);
+        if (!isFinite(delta)) return { arrow: '→', label: '稳定' };
+        if (delta > epsilon) return { arrow: '↗️', label: '上升' };
+        if (delta < -epsilon) return { arrow: '↘️', label: '下降' };
+        return { arrow: '→', label: '稳定' };
+      } catch {
+        return { arrow: '→', label: '稳定' };
+      }
+    }
+
+    // 统计 N 分钟内活动数量
+    countActivitiesInWindow(activities = [], minutes = 10) {
+      try {
+        const cutoff = Date.now() - minutes * 60_000;
+        return (activities || []).filter(a => {
+          const t = typeof a?.timestamp === 'number' ? a.timestamp : Date.parse(a?.timestamp);
+          return isFinite(t) && t >= cutoff;
+        }).length;
+      } catch {
+        return 0;
+      }
+    }
+
     getRecentActivities() {
       try {
         const mv = this.dataManager?.dependencyChecker?.getSPM55Variable?.('activity_log.recent_activities');
@@ -4264,6 +4848,76 @@
         description: h.system || '事件',
         details: h.status || '',
       }));
+    }
+
+    // 规范化活动类型，兼容历史记录与监督层上报
+    normalizeActivity(a = {}) {
+      const typeRaw = String(a.type || a.level || a.category || '').toLowerCase();
+      let type = 'info';
+      if (/persona|人格/.test(typeRaw)) type = 'persona';
+      else if (/tech|技巧/.test(typeRaw)) type = 'technique';
+      else if (/evo|evolution|演化/.test(typeRaw)) type = 'evolution';
+      else if (/sys|supervisor|system|spm/.test(typeRaw)) type = 'system';
+      else if (/warn|warning|预警/.test(typeRaw)) type = 'warn';
+      else if (/error|fail|异常/.test(typeRaw)) type = 'error';
+      else if (typeRaw) type = typeRaw;
+      return {
+        timestamp: a.timestamp,
+        type,
+        description: a.description || a.message || a.title || a.type || '',
+        details: a.details || a.extra || a.status || '',
+      };
+    }
+
+    // 活动筛选器
+    filterActivities(list = [], filter = 'all') {
+      if (!filter || filter === 'all') return list;
+      return list.filter(a => (a?.type || '') === filter);
+    }
+
+    // 活动类型到样式类名
+    getActivityClass(type = '') {
+      const t = String(type).toLowerCase();
+      return `spm-activity-${t}`;
+    }
+
+    getActivityLabel(type = 'all') {
+      const map = {
+        all: '全部',
+        persona: '人格',
+        technique: '技巧',
+        evolution: '演化',
+        system: '系统',
+        warn: '预警',
+        error: '错误',
+        info: '信息',
+      };
+      return map[type] || String(type);
+    }
+
+    getActivityIcon(type = '') {
+      const svg = p => `<svg viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">${p}</svg>`;
+      const icons = {
+        persona: svg(
+          '<path d="M12 12c2.21 0 4-1.79 4-4S14.21 4 12 4 8 5.79 8 8s1.79 4 4 4zm0 2c-2.67 0-8 1.34-8 4v2h16v-2c0-2.66-5.33-4-8-4z"/>',
+        ),
+        technique: svg(
+          '<path d="M3 17.25V21h3.75L17.81 9.94l-3.75-3.75L3 17.25zM20.71 7.04a1.003 1.003 0 0 0 0-1.42l-2.34-2.34a1.003 1.003 0 0 0-1.42 0l-1.83 1.83 3.75 3.75 1.84-1.82z"/>',
+        ),
+        evolution: svg(
+          '<path d="M7 14c-1.66 0-3-1.34-3-3 0-.46.11-.9.3-1.28L1 6v12h12l-3.72-3.72c-.38.19-.82.3-1.28.3zm10-4c0-2.21-1.79-4-4-4-.9 0-1.73.3-2.4.8l5.6 5.6c.5-.67.8-1.5.8-2.4zM14 3l7 7-1.41 1.41L12.59 4.41 14 3z"/>',
+        ),
+        system: svg('<path d="M4 6h16v10H4z"/><path d="M2 18h20v2H2z"/>'),
+        warn: svg('<path d="M1 21h22L12 2 1 21zm12-3h-2v2h2v-2zm0-8h-2v6h2V10z"/>'),
+        error: svg(
+          '<path d="M12 2C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2zm1 15h-2v-2h2v2zm0-4h-2V7h2v6z"/>',
+        ),
+        info: svg(
+          '<path d="M11 17h2v-6h-2v6zm0-8h2V7h-2v2zm1-7C6.48 2 2 6.48 2 12s4.48 10 10 10 10-4.48 10-10S17.52 2 12 2z"/>',
+        ),
+      };
+      const t = String(type).toLowerCase();
+      return icons[t] || icons.info;
     }
 
     attachOverviewHandlers(container) {
@@ -4283,9 +4937,22 @@
                 return this.openPersonaMixDialog();
               case 'view-persona-history':
                 return this.openHistoryDialog('persona');
+              case 'view-tech-detail':
+                return this.openTechniqueDetail();
               case 'show-tech-performance':
               case 'show-tech-level':
                 return this.openTechniqueDetail();
+              case 'reset-technique': {
+                try {
+                  const getVar = k => this.dataManager?.dependencyChecker?.getSPM55Variable?.(k);
+                  const name = getVar('technique_system.current_technique');
+                  const ok = confirm(`确定重置${name ? '【' + name + '】' : ''}的统计数据？`);
+                  if (ok) this.dispatchCommand('technique-reset', name ? { technique: name } : undefined);
+                } catch (e) {
+                  console.error(e);
+                }
+                return;
+              }
               case 'export-data': {
                 try {
                   const exp = new DataExporter();
@@ -4313,6 +4980,8 @@
                 }
                 return;
               }
+              case 'view-stats-detail':
+                return this.openStatsDetailDialog();
               case 'run-diagnostics':
               case 'system-validate':
                 return this.switchView('diagnostics');
@@ -4326,11 +4995,26 @@
                 // 清理监督层告警可通过指令交给后端实现；前端仅提示
                 alert('已提交清除警告指令');
                 return this.dispatchCommand('alerts-clear');
+              case 'switch-technique': {
+                const tech = payload?.technique;
+                if (tech) this.dispatchCommand('use-technique', { technique: tech });
+                return;
+              }
               case 'show-evo-progress':
+                return this.openHistoryDialog('evolution');
+              case 'view-evo-history':
                 return this.openHistoryDialog('evolution');
               case 'reset-persona-weights':
                 if (confirm('确定重置所有人格权重为默认值？')) this.dispatchCommand('persona-weights-reset');
                 return;
+              case 'reset-evolution':
+                if (confirm('确定重置演化数据？该操作不可撤销。')) this.dispatchCommand('evolution-reset');
+                return;
+              case 'add-experience': {
+                const amt = Number(payload?.amount ?? 10);
+                if (!Number.isNaN(amt) && amt !== 0) this.dispatchCommand('experience-add', { amount: amt });
+                return;
+              }
               case 'set-evolution-direction': {
                 const dir = prompt('设置演化方向（例如：正向/逆向/停滞/自定义）');
                 if (dir) this.dispatchCommand('evolution-set-direction', { direction: dir });
@@ -4345,6 +5029,119 @@
               case 'restore-defaults':
                 if (confirm('确定恢复默认设置？这将覆盖当前配置。')) this.dispatchCommand('restore-defaults');
                 return;
+              case 'toggle-activation': {
+                try {
+                  const getVar = k => this.dataManager?.dependencyChecker?.getSPM55Variable?.(k);
+                  const status = String(getVar('spm_system.status') || '').toLowerCase();
+                  const active = status === 'active' || status === '运行中' || status === 'on';
+                  const actionType = active ? 'spm-deactivate' : 'spm-activate';
+                  this.dispatchCommand(actionType);
+                  setTimeout(() => this.renderOverview(container), 1000);
+                } catch (e) {
+                  console.error(e);
+                }
+                return;
+              }
+              case 'advanced-interaction':
+                this.dispatchCommand('advanced-interaction');
+                return;
+              case 'context-analysis':
+                this.dispatchCommand('context-analysis');
+                return;
+              case 'line-gen':
+                this.dispatchCommand('line-gen');
+                return;
+              case 'pose-suggest':
+                this.dispatchCommand('pose-suggest');
+                return;
+              case 'performance-optimize':
+                return this.openPerformanceOptimizeDialog();
+              case 'statistics-analysis':
+                return this.switchView('table');
+              case 'performance-monitor':
+                return this.switchView('diagnostics');
+              case 'refresh-now': {
+                try {
+                  if (el instanceof HTMLButtonElement) {
+                    const old = el.textContent;
+                    el.disabled = true;
+                    el.textContent = '刷新中…';
+                    this.refreshData('manual').finally(() => {
+                      el.disabled = false;
+                      el.textContent = old || '实时刷新';
+                    });
+                  } else {
+                    this.refreshData('manual');
+                  }
+                } catch (e) {
+                  console.error(e);
+                }
+                return;
+              }
+              case 'activity-filter': {
+                try {
+                  const t = el.getAttribute('data-type') || 'all';
+                  this._activityFilter = t;
+                  try {
+                    localStorage.setItem('spm.activity.filter', t);
+                  } catch {}
+                  this.renderOverview(container);
+                } catch (e) {
+                  console.error(e);
+                }
+                return;
+              }
+              case 'activity-window': {
+                try {
+                  const m = Number(el.getAttribute('data-minutes')) || 10;
+                  this._activityMinutes = m;
+                  try {
+                    localStorage.setItem('spm.activity.minutes', String(m));
+                  } catch {}
+                  this.renderOverview(container);
+                } catch (e) {
+                  console.error(e);
+                }
+                return;
+              }
+              case 'open-activity': {
+                try {
+                  const p = el.getAttribute('data-payload');
+                  let obj = null;
+                  try {
+                    obj = p ? JSON.parse(p) : null;
+                  } catch {}
+                  this.openActivityDetailDialog(obj);
+                } catch (e) {
+                  console.error(e);
+                }
+                return;
+              }
+              case 'activity-toggle-showall': {
+                try {
+                  this._activityShowAll = !this._activityShowAll;
+                  try {
+                    localStorage.setItem('spm.activity.showAll', this._activityShowAll ? '1' : '0');
+                  } catch {}
+                  this.renderOverview(container);
+                } catch (e) {
+                  console.error(e);
+                }
+                return;
+              }
+              case 'toggle-monitoring': {
+                try {
+                  const paused = !!this.eventManager?.isPaused;
+                  if (paused) this.eventManager.resumeAutoUpdate();
+                  else this.eventManager.pauseAutoUpdate();
+                  if (el instanceof HTMLButtonElement) {
+                    el.textContent = paused ? '暂停监控' : '恢复监控';
+                  }
+                } catch (e) {
+                  console.error(e);
+                }
+                return;
+              }
               default:
                 this.dispatchCommand(action, payload, el);
             }
@@ -4352,6 +5149,68 @@
           { passive: true },
         );
       });
+      // 搜索与仅含详情
+      try {
+        const search = container.querySelector('#spm-activity-search');
+        if (search) {
+          search.addEventListener(
+            'input',
+            e => {
+              const val = String(e.target?.value || '').slice(0, 100);
+              this._activitySearch = val;
+              try {
+                localStorage.setItem('spm.activity.search', val);
+              } catch {}
+              clearTimeout(this._activitySearchTimer);
+              this._activitySearchTimer = setTimeout(() => this.renderOverview(container), 180);
+            },
+            { passive: true },
+          );
+          search.addEventListener(
+            'dblclick',
+            () => {
+              this._activitySearch = '';
+              try {
+                localStorage.setItem('spm.activity.search', '');
+              } catch {}
+              this.renderOverview(container);
+            },
+            { passive: true },
+          );
+        }
+        const chk = container.querySelector('#spm-activity-detailsOnly');
+        if (chk) {
+          chk.addEventListener(
+            'change',
+            e => {
+              const v = !!e.target?.checked;
+              this._activityDetailsOnly = v;
+              try {
+                localStorage.setItem('spm.activity.detailsOnly', v ? '1' : '0');
+              } catch {}
+              this.renderOverview(container);
+            },
+            { passive: true },
+          );
+        }
+      } catch {}
+      // 绑定演化路径阶段 chip 点击，打开阶段详情
+      try {
+        const pathBox = container.querySelector('.spm-card.evolution .spm-path');
+        if (pathBox) {
+          pathBox.addEventListener(
+            'click',
+            e => {
+              const t = e.target && (e.target.closest ? e.target.closest('.spm-chip') : null);
+              if (t && pathBox.contains(t)) {
+                const stage = t.getAttribute('data-stage') || '';
+                if (stage) this.openStageDetailDialog(stage);
+              }
+            },
+            { passive: true },
+          );
+        }
+      } catch {}
     }
 
     dispatchCommand(action, payload, targetBtn) {
@@ -4382,26 +5241,56 @@
 
     updateStatsVisuals(healthValue, trend = []) {
       try {
-        const gauge = document.getElementById('spm-health-gauge');
-        const spark = document.getElementById('spm-health-spark');
-        if (gauge && healthValue != null) {
-          const deg = Math.round((Math.max(0, Math.min(100, healthValue)) / 100) * 360);
-          const color = healthValue >= 80 ? '#10b981' : healthValue >= 60 ? '#f59e0b' : '#ef4444';
-          gauge.style.background = `conic-gradient(${color} 0deg ${deg}deg, rgba(255,255,255,.1) ${deg}deg 360deg)`;
-          gauge.setAttribute('data-val', String(Math.round(healthValue)));
-        }
-        if (spark && trend && trend.length) {
-          const xs = trend.map((_, i) => i);
-          const ys = trend.map(v => Math.max(0, Math.min(100, Number(v) || 0)));
-          const maxX = Math.max(1, xs[xs.length - 1] || 1);
-          const path = ys
-            .map((y, i) => {
-              const x = (i / maxX) * 160;
-              const yy = 40 - (y / 100) * 40;
-              return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${yy.toFixed(1)}`;
+        const ensureDiv = (id, cls) => {
+          let el = document.getElementById(id);
+          if (!el) return null;
+          if (el.tagName.toLowerCase() === 'svg') {
+            const div = document.createElement('div');
+            div.id = id;
+            if (cls) div.className = cls;
+            else div.className = 'spm-gauge';
+            el.replaceWith(div);
+            el = div;
+          } else if (cls) {
+            el.classList.add(cls);
+          }
+          return el;
+        };
+        const gEl = ensureDiv('spm-health-gauge', 'spm-gauge');
+        const sEl = ensureDiv('spm-health-spark', 'spm-mini-chart');
+        // 仪表
+        if (gEl && healthValue != null) {
+          this.ensureEChartsLoaded()
+            .then(echarts => {
+              const styles = getComputedStyle(document.documentElement);
+              const textColor = styles.getPropertyValue('--spm-text')?.trim() || '#e5e7eb';
+              const inst = this._charts.get('spm-health-gauge') || echarts.init(gEl);
+              this._charts.set('spm-health-gauge', inst);
+              inst.setOption({
+                tooltip: { formatter: '{b}: {c}%', textStyle: { color: textColor } },
+                series: [
+                  {
+                    type: 'gauge',
+                    min: 0,
+                    max: 100,
+                    progress: { show: true, width: 10 },
+                    axisLine: { lineStyle: { width: 10 } },
+                    splitLine: { show: false },
+                    axisTick: { show: false },
+                    axisLabel: { show: false },
+                    pointer: { show: true },
+                    title: { show: false },
+                    detail: { valueAnimation: true, formatter: '{value}%', color: textColor },
+                    data: [{ value: Math.max(0, Math.min(100, Number(healthValue) || 0)), name: '健康度' }],
+                  },
+                ],
+              });
             })
-            .join(' ');
-          spark.innerHTML = `<path d="${path}" fill="none" stroke="var(--spm-accent,#a78bfa)" stroke-width="2" />`;
+            .catch(() => {});
+        }
+        // 迷你趋势
+        if (sEl && trend && trend.length) {
+          this.updateSparkline('spm-health-spark', trend, undefined, 'var(--spm-accent,#a78bfa)');
         }
       } catch {}
     }
@@ -4409,27 +5298,40 @@
     // 通用迷你折线图渲染（用于响应时间/内存）
     updateSparkline(svgId, series = [], yMaxOverride, stroke = '#22d3ee') {
       try {
-        const svg = document.getElementById(svgId);
-        if (!svg) return;
-        if (!Array.isArray(series) || series.length === 0) {
-          svg.innerHTML = '';
-          return;
-        }
-        const w = Number(svg.getAttribute('viewBox')?.split(' ')?.[2]) || 160;
-        const h = Number(svg.getAttribute('viewBox')?.split(' ')?.[3]) || 40;
-        const min = Math.min(...series);
-        const max = Math.max(typeof yMaxOverride === 'number' ? yMaxOverride : -Infinity, ...series);
-        const span = max - min || 1;
-        const n = series.length - 1 || 1;
-        const path = series
-          .map((v, i) => {
-            const x = (i / n) * w;
-            const norm = (v - min) / span;
-            const y = h - norm * h;
-            return `${i === 0 ? 'M' : 'L'}${x.toFixed(1)},${y.toFixed(1)}`;
+        const ensureDiv = id => {
+          let el = document.getElementById(id);
+          if (!el) return null;
+          if (el.tagName.toLowerCase() === 'svg') {
+            const div = document.createElement('div');
+            div.id = id;
+            div.className = 'spm-mini-chart';
+            el.replaceWith(div);
+            el = div;
+          } else {
+            el.classList.add('spm-mini-chart');
+          }
+          return el;
+        };
+        const el = ensureDiv(svgId);
+        if (!el) return;
+        const data = (Array.isArray(series) ? series : []).map((v, i) => [i, Number(v) || 0]);
+        const yMax = yMaxOverride || (data.length ? Math.max(...data.map(d => d[1])) * 1.2 : 1);
+        this.ensureEChartsLoaded()
+          .then(echarts => {
+            const styles = getComputedStyle(document.documentElement);
+            const textColor = styles.getPropertyValue('--spm-text')?.trim() || '#e5e7eb';
+            const inst = this._charts.get(svgId) || echarts.init(el);
+            this._charts.set(svgId, inst);
+            inst.setOption({
+              grid: { left: 4, right: 4, top: 4, bottom: 8 },
+              xAxis: { type: 'value', show: false, axisLabel: { color: textColor } },
+              yAxis: { type: 'value', show: false, min: 0, max: yMax, axisLabel: { color: textColor } },
+              tooltip: { trigger: 'axis', textStyle: { color: textColor } },
+              dataZoom: [{ type: 'inside', xAxisIndex: 0 }],
+              series: [{ type: 'line', smooth: true, symbol: 'none', lineStyle: { width: 2, color: stroke }, data }],
+            });
           })
-          .join(' ');
-        svg.innerHTML = `<path d="${path}" fill="none" stroke="${stroke}" stroke-width="2" />`;
+          .catch(() => {});
       } catch (e) {
         console.warn('[SPM] updateSparkline 失败:', e);
       }
@@ -4632,41 +5534,230 @@
 
     openHistoryDialog(type = 'all') {
       try {
-        const activities = this.getRecentActivities() || [];
-        if (!activities.length) return alert('暂无历史记录');
-        const sections = this.groupActivitiesByDay(activities);
         const ov = this.createOverlay();
         const dlg = document.createElement('div');
         dlg.className = 'spm-dialog';
         dlg.innerHTML = `
-          <div class="hd">🧬 历史记录 <button class="spm-x" aria-label="close">✕</button></div>
+          <div class="hd">📜 历史时间线
+            <span style="margin-left:auto"></span>
+            <button class="spm-btn ghost" data-act="export">导出</button>
+            <button class="spm-btn ghost" data-act="clear">清空</button>
+            <button class="spm-x" aria-label="close">✕</button>
+          </div>
           <div class="bd">
-            ${sections
-              .map(
-                sec => `
-              <div>
-                <div style="font-weight:600;margin:6px 0">${escapeHtml(sec.title)}</div>
-                <div class="spm-timeline">
-                  ${sec.items
-                    .map(
-                      a => `
-                    <div class="spm-tl-item">
-                      <div style="opacity:.8;font-size:12px">${escapeHtml(
-                        this.formatRelativeTime(a.timestamp),
-                      )} · ${escapeHtml(a.type || '')}</div>
-                      <div>${escapeHtml(a.description || '')}</div>
-                      ${a.details ? `<div style=\"opacity:.85;font-size:12px\">${escapeHtml(a.details)}</div>` : ''}
-                    </div>`,
-                    )
-                    .join('')}
-                </div>
-              </div>`,
-              )
-              .join('')}
+            <div class="spm-timeline" id="spm-history-tl"></div>
+          </div>`;
+        ov.appendChild(dlg);
+        document.body.appendChild(ov);
+
+        const list = (this.getRecentActivities() || []).map(a => this.normalizeActivity(a)).filter(Boolean);
+        const labelOf = ts => {
+          const d = new Date(typeof ts === 'number' ? ts : Date.parse(ts));
+          const today = new Date();
+          const ds = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+          const dd = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+          const diff = Math.floor((ds - dd) / 86400000);
+          if (diff <= 0) return 'Today';
+          if (diff === 1) return '昨天';
+          return `${diff}天前`;
+        };
+        const groups = new Map();
+        list.forEach(a => {
+          const k = labelOf(a.timestamp || Date.now());
+          if (!groups.has(k)) groups.set(k, []);
+          groups.get(k).push(a);
+        });
+        const host = dlg.querySelector('#spm-history-tl');
+        const frag = document.createDocumentFragment();
+        for (const [label, items] of groups.entries()) {
+          const g = document.createElement('div');
+          g.className = 'spm-tl-group';
+          g.innerHTML = `<div class="spm-tl-title">${escapeHtml(label)}</div>`;
+          items.sort((a, b) => (b.timestamp || 0) - (a.timestamp || 0));
+          items.forEach(a => {
+            const cls = ['spm-tl-item'];
+            const t = String(a.type || '').toLowerCase();
+            if (t.includes('error')) cls.push('err');
+            else if (t.includes('warn')) cls.push('warn');
+            const el = document.createElement('div');
+            el.className = cls.join(' ');
+            const tt = this.formatRelativeTime(a.timestamp);
+            const typeLabel = this.getActivityLabel(a.type || '');
+            const icon = this.getActivityIcon(a.type || '');
+            const desc = escapeHtml(a.description || '');
+            el.innerHTML = `<div><span class="spm-tl-type">${typeLabel}</span><span class="spm-tl-time">${tt}</span></div>
+                            <div class="spm-tl-desc">${icon} ${desc} ${
+              a.details ? `<span class=\"spm-muted\"> · ${escapeHtml(a.details)}</span>` : ''
+            }</div>`;
+            g.appendChild(el);
+          });
+          frag.appendChild(g);
+        }
+        host.appendChild(frag);
+
+        // 统计概览（草图：总演化时间/阶段变化/经验增长/技巧提升）
+        try {
+          const statBox = document.createElement('div');
+          statBox.style.marginTop = '8px';
+          statBox.innerHTML = (() => {
+            const ts = list
+              .map(a => a.timestamp)
+              .filter(Boolean)
+              .sort();
+            const spanDays = ts.length ? Math.max(1, Math.round((Math.max(...ts) - Math.min(...ts)) / 86400000)) : 0;
+            const stageChange = list.filter(
+              a => /evolution|演化/i.test(a.type || '') && /阶段|stage|进度|progress/i.test(a.description || ''),
+            ).length;
+            const expGain = list
+              .map(a => /\+\s?(\d+)\s?经验|exp\s*\+\s*(\d+)/i.exec(a.description || a.details || ''))
+              .map(m => (m ? Number(m[1] || m[2] || 0) : 0))
+              .reduce((a, b) => a + b, 0);
+            const techInvolved = new Set(
+              list
+                .filter(a => /tech|技巧/i.test(a.type || '') || /技巧|熟练度|proficiency/i.test(a.description || ''))
+                .map(a => (a.description || '').replace(/.*?[:：]\s*/, '').split(/\s|（|\(|,|，/)[0]),
+            ).size;
+            return `
+              <div class="spm-section-sub">统计概览</div>
+              <div class="spm-list-grid">
+                <div>• 总演化时间：${spanDays} 天</div>
+                <div>• 阶段变化：${stageChange} 次</div>
+                <div>• 经验值增长：+${expGain}</div>
+                <div>• 技巧提升：${techInvolved} 项</div>
+              </div>`;
+          })();
+          host.parentElement?.appendChild(statBox);
+        } catch {}
+
+        setTimeout(() => {
+          try {
+            const first = dlg.querySelector('input, button, select, textarea, [href], [tabindex]:not([tabindex="-1"])');
+            (first || dlg).focus();
+          } catch {}
+        }, 0);
+        const close = () => {
+          try {
+            document.body.removeChild(ov);
+          } catch {}
+        };
+        dlg.querySelector('.spm-x')?.addEventListener('click', close);
+        dlg.addEventListener('click', e => {
+          const btn = e.target.closest('button[data-act]');
+          if (!btn) return;
+          const act = btn.getAttribute('data-act');
+          if (act === 'export') {
+            try {
+              new DataExporter().exportToJSON(list, 'spm-history.json');
+            } catch {}
+          } else if (act === 'clear') {
+            if (confirm('确定清空历史记录？')) {
+              this.dataManager?.clearHistory?.();
+              host.innerHTML = '';
+            }
+          }
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    // 阶段详情弹窗：展示阶段要求、达成度与建议
+    openStageDetailDialog(stageName = '') {
+      try {
+        const getVar = k => this.dataManager?.dependencyChecker?.getSPM55Variable?.(k);
+        const currentStage = getVar('evolution_system.current_stage') || '';
+        const evoPath = getVar('evolution_system.evolution_path') || '';
+        const reqMap = getVar('evolution_system.stage_requirements') || {};
+        const expTrack = getVar('evolution_system.experience_tracking') || {};
+        const avgPer = Number(expTrack.avg_experience_per_interaction);
+        const reqForStage = reqMap && typeof reqMap === 'object' ? reqMap[stageName] || null : null;
+
+        // 规范化阶段要求为 [{key, cur, req, status, gap}]
+        const rows = [];
+        if (reqForStage && typeof reqForStage === 'object') {
+          Object.entries(reqForStage).forEach(([k, v]) => {
+            let cur,
+              req,
+              status = '未知',
+              gap = null;
+            if (v && typeof v === 'object') {
+              cur = v.current ?? v.cur ?? v.value ?? (Array.isArray(v) ? v[0] : undefined);
+              req = v.required ?? v.req ?? v.target ?? (Array.isArray(v) ? v[1] : undefined);
+            } else {
+              // 标量视为目标，当前未知
+              req = v;
+            }
+            const nCur = Number(cur);
+            const nReq = Number(req);
+            if (cur != null && req != null && isFinite(nCur) && isFinite(nReq)) {
+              gap = Math.max(0, nReq - nCur);
+              status = nCur >= nReq ? '已达成' : '进行中';
+            } else if (cur != null && req == null) {
+              status = '已记录';
+            } else if (cur == null && req != null) {
+              status = '待达成';
+            }
+            rows.push({ key: k, cur, req, status, gap });
+          });
+        } else {
+          // 未找到特定阶段，尽量罗列可用阶段名称
+          Object.keys(reqMap || {}).forEach(k => rows.push({ key: k, cur: '—', req: '—', status: '未知', gap: null }));
+        }
+
+        const met = rows.filter(r => r.status === '已达成' || Number(r.gap) === 0).length;
+        const progress = rows.length ? Math.round((met / rows.length) * 100) : 0;
+
+        const ov = this.createOverlay();
+        const dlg = document.createElement('div');
+        dlg.className = 'spm-dialog';
+        dlg.innerHTML = `
+          <div class="hd">🧬 阶段详情 - ${escapeHtml(stageName)} ${
+          stageName === currentStage ? '<span class=spm-chip>当前</span>' : ''
+        }
+            <button class="spm-x" aria-label="close">✕</button>
+          </div>
+          <div class="bd">
+            ${
+              evoPath
+                ? `<div style="margin-bottom:8px"><span class="spm-chip">路径</span> ${this.renderEvoPath(
+                    String(evoPath),
+                    String(currentStage),
+                  )}</div>`
+                : ''
+            }
+            <div style="margin:6px 0"><span class="spm-chip">阶段达成度</span> ${progress}%</div>
+            <div class="spm-list-grid">
+              ${
+                rows.length
+                  ? rows
+                      .map(r => {
+                        const cur = r.cur != null ? String(r.cur) : '—';
+                        const req = r.req != null ? String(r.req) : '—';
+                        const gap = r.gap != null ? `${r.gap}` : '—';
+                        return `<div>• ${escapeHtml(r.key)}：${escapeHtml(cur)}/${escapeHtml(
+                          req,
+                        )}  <span class="spm-chip">${escapeHtml(
+                          r.status,
+                        )}</span>  <span class="spm-chip">差值 ${escapeHtml(gap)}</span></div>`;
+                      })
+                      .join('')
+                  : '<div class="spm-empty">未找到该阶段的具体要求</div>'
+              }
+            </div>
+            ${
+              isFinite(avgPer) && avgPer > 0
+                ? `<div class="spm-muted" style="margin-top:6px">估算：若平均每次交互经验≈${Math.round(
+                    avgPer,
+                  )}, 则达到目标大致还需 ${(() => {
+                    const need = rows.map(r => Number(r.gap) || 0).reduce((a, b) => a + b, 0);
+                    return need > 0 ? Math.ceil(need / avgPer) : 0;
+                  })()} 次交互</div>`
+                : ''
+            }
           </div>
           <div class="ft">
-            <button class="spm-btn ghost" data-act="export">导出历史</button>
-            <button class="spm-btn ghost" data-act="clear">清除记录</button>
+            <button class="spm-btn" data-act="focus">设为目标阶段</button>
+            <button class="spm-btn ghost" data-act="accelerate">尝试加速</button>
             <button class="spm-btn" data-act="close">关闭</button>
           </div>`;
         ov.appendChild(dlg);
@@ -4684,17 +5775,159 @@
         };
         dlg.querySelector('.spm-x')?.addEventListener('click', close);
         dlg.querySelector('[data-act="close"]')?.addEventListener('click', close);
-        dlg.querySelector('[data-act="export"]')?.addEventListener('click', () => {
+        dlg.querySelector('[data-act="focus"]')?.addEventListener('click', () => {
+          this.dispatchCommand('evolution-set-direction', { direction: stageName });
+          close();
+        });
+        dlg.querySelector('[data-act="accelerate"]')?.addEventListener('click', () => {
+          this.dispatchCommand('accelerate-evolution', { target: stageName });
+          close();
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    // 性能优化建议弹窗：基于趋势与当前指标给出建议，并可一键应用
+    openPerformanceOptimizeDialog() {
+      try {
+        const getVar = k => this.dataManager?.dependencyChecker?.getSPM55Variable?.(k);
+        const resp = Number(getVar('system_monitoring.response_time'));
+        const mem = Number(getVar('system_monitoring.memory_usage'));
+        const health = Number(getVar('spm_system.performance.health_score'));
+        const interval = Number(this.config?.get('updateInterval')) || 30000;
+        const autoSync = Number(this.config?.get('autoSyncInterval')) || 60000;
+
+        // 趋势
+        const trend = {
+          health: this.computeTrendDirection(this._healthTrend, { window: 5 }),
+          resp: this.computeTrendDirection(this._respTrend, { window: 5 }),
+          mem: this.computeTrendDirection(this._memTrend, { window: 5 }),
+        };
+
+        const suggestions = [];
+        if (isFinite(mem) && (mem > 800 || trend.mem.arrow === '↗️')) {
+          suggestions.push({ id: 'clear-cache', text: '内存偏高或上升：清理缓存以释放内存', action: 'clear-cache' });
+        }
+        if (isFinite(resp) && (resp > 2.5 || trend.resp.arrow === '↗️')) {
+          suggestions.push({
+            id: 'increase-interval',
+            text: '响应时间偏高：适当增加刷新间隔减轻压力',
+            action: 'increase-interval',
+          });
+        }
+        if (isFinite(health) && health < 60) {
+          suggestions.push({
+            id: 'pause-monitor',
+            text: '健康度较低：临时暂停监控 2 分钟，待系统恢复',
+            action: 'pause-monitor',
+          });
+        }
+        if (!suggestions.length) {
+          suggestions.push({ id: 'noop', text: '系统表现稳定，目前无需优化。', action: 'none' });
+        }
+
+        const ov = this.createOverlay();
+        const dlg = document.createElement('div');
+        dlg.className = 'spm-dialog';
+        dlg.innerHTML = `
+          <div class="hd">🚀 性能优化建议 <button class="spm-x" aria-label="close">✕</button></div>
+          <div class="bd">
+            <div class="spm-list-grid">
+              ${suggestions
+                .map(
+                  s =>
+                    `<div>• ${escapeHtml(s.text)} ${
+                      s.action !== 'none'
+                        ? `<button class=\"spm-btn ghost\" data-sug=\"${escapeHtml(s.id)}\">应用</button>`
+                        : ''
+                    }</div>`,
+                )
+                .join('')}
+            </div>
+            <div class="spm-muted" style="margin-top:8px">当前刷新间隔：${Math.round(
+              interval / 1000,
+            )}s · 自动同步：${Math.round(autoSync / 1000)}s</div>
+          </div>
+          <div class="ft">
+            <button class="spm-btn ghost" data-act="defaults">使用推荐设置</button>
+            <button class="spm-btn" data-act="close">关闭</button>
+          </div>`;
+        ov.appendChild(dlg);
+        document.body.appendChild(ov);
+        setTimeout(() => {
           try {
-            new DataExporter().exportToJSON(activities, 'spm-history.json');
+            const first = dlg.querySelector('input, button, select, textarea, [href], [tabindex]:not([tabindex="-1"])');
+            (first || dlg).focus();
           } catch {}
+        }, 0);
+        const close = () => {
+          try {
+            document.body.removeChild(ov);
+          } catch {}
+        };
+        dlg.querySelector('.spm-x')?.addEventListener('click', close);
+        dlg.querySelector('[data-act="close"]')?.addEventListener('click', close);
+        // 单项应用
+        dlg.querySelectorAll('[data-sug]').forEach(btn => {
+          btn.addEventListener(
+            'click',
+            () => {
+              const id = btn.getAttribute('data-sug');
+              this.applyPerformanceSuggestion(id);
+              btn.textContent = '已应用';
+              btn.setAttribute('disabled', 'true');
+            },
+            { passive: true },
+          );
         });
-        dlg.querySelector('[data-act="clear"]')?.addEventListener('click', async () => {
-          if (confirm('确定清除内部历史记录？')) {
-            this.dataManager.clearHistory();
-            close();
+        // 推荐设置：安全、温和的默认
+        dlg.querySelector('[data-act="defaults"]')?.addEventListener('click', () => {
+          this.applyPerformanceSuggestion('clear-cache');
+          this.applyPerformanceSuggestion('increase-interval');
+          close();
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    // 实际执行性能建议
+    applyPerformanceSuggestion(id) {
+      try {
+        switch (id) {
+          case 'clear-cache': {
+            try {
+              this.dataManager?.cache?.clear?.();
+            } catch {}
+            this.dispatchCommand('cache-clear');
+            break;
           }
-        });
+          case 'increase-interval': {
+            const cur = Number(this.config?.get('updateInterval')) || 30000;
+            const next = Math.min(120000, Math.max(45000, cur + 15000)); // 45s~120s
+            this.config?.set('updateInterval', next);
+            try {
+              this.eventManager?.setupAutoUpdate?.(next);
+            } catch {}
+            this.dispatchCommand('update-interval-set', { ms: next });
+            break;
+          }
+          case 'pause-monitor': {
+            try {
+              this.eventManager?.pauseAutoUpdate?.();
+            } catch {}
+            setTimeout(() => {
+              try {
+                this.eventManager?.resumeAutoUpdate?.();
+              } catch {}
+            }, 120000);
+            this.dispatchCommand('monitor-pause', { ms: 120000 });
+            break;
+          }
+          default:
+            break;
+        }
       } catch (e) {
         console.error(e);
       }
@@ -4766,6 +5999,196 @@
         activity_log: { recent_activities: this.getRecentActivities() },
         history: this.dataManager?.getHistory?.() || [],
       };
+    }
+
+    // 统计图表详情弹窗：放大显示健康度/响应/内存趋势，并可导出数据（支持窗口切换）
+    openStatsDetailDialog() {
+      try {
+        const overlay = this.createOverlay();
+        const container = document.createElement('div');
+        container.className = 'spm-dialog';
+        container.innerHTML = `
+          <div class="hd">📊 统计图表详情
+            <span style="margin-left:auto"></span>
+            <button class="spm-btn ghost" data-act="w30">30</button>
+            <button class="spm-btn ghost" data-act="w60">60</button>
+            <button class="spm-btn ghost" data-act="w120">120</button>
+            <button class="spm-btn ghost" data-act="export">导出</button>
+            <button class="spm-x" aria-label="close">✕</button>
+          </div>
+          <div class="bd">
+            <div id="spm-chart-health" style="height:160px"></div>
+            <div id="spm-chart-response" style="height:180px;margin-top:8px"></div>
+            <div id="spm-chart-memory" style="height:180px;margin-top:8px"></div>
+          </div>`;
+        overlay.appendChild(container);
+        document.body.appendChild(overlay);
+
+        let win = Number(localStorage.getItem('spm.stats.window')) || 60;
+        const buildData = n => ({
+          health: (Array.isArray(this._healthTrend) ? this._healthTrend : []).slice(-n),
+          resp: (Array.isArray(this._respTrend) ? this._respTrend : []).slice(-n),
+          mem: (Array.isArray(this._memTrend) ? this._memTrend : []).slice(-n),
+        });
+        const updateCharts = echarts => {
+          const d = buildData(win);
+          const x = d.health.map((_, i) => i);
+          const h = this._charts.get('dlg-health') || echarts.init(container.querySelector('#spm-chart-health'));
+          const r = this._charts.get('dlg-resp') || echarts.init(container.querySelector('#spm-chart-response'));
+          const m = this._charts.get('dlg-mem') || echarts.init(container.querySelector('#spm-chart-memory'));
+          const styles = getComputedStyle(document.documentElement);
+          const textColor = styles.getPropertyValue('--spm-text')?.trim() || '#e5e7eb';
+          const borderColor = styles.getPropertyValue('--spm-border')?.trim() || 'rgba(255,255,255,0.18)';
+          const common = {
+            tooltip: { trigger: 'axis', textStyle: { color: textColor } },
+            grid: { left: 30, right: 16, top: 20, bottom: 24 },
+            xAxis: {
+              type: 'category',
+              data: x,
+              boundaryGap: false,
+              axisLabel: { color: textColor },
+              axisLine: { lineStyle: { color: borderColor } },
+              splitLine: { show: true, lineStyle: { color: borderColor, opacity: 0.3 } },
+            },
+            yAxis: {
+              type: 'value',
+              axisLabel: { color: textColor },
+              axisLine: { lineStyle: { color: borderColor } },
+              splitLine: { show: true, lineStyle: { color: borderColor, opacity: 0.3 } },
+            },
+            axisPointer: {
+              label: { color: textColor, backgroundColor: 'rgba(0,0,0,0.45)' },
+              lineStyle: { color: textColor },
+            },
+            legend: { textStyle: { color: textColor } },
+            dataZoom: [{ type: 'inside' }, { type: 'slider' }],
+          };
+          h.setOption({
+            ...common,
+            series: [{ type: 'line', smooth: true, data: d.health, name: '健康度', areaStyle: {} }],
+          });
+          r.setOption({
+            ...common,
+            series: [{ type: 'line', smooth: true, data: d.resp, name: '响应(ms)', areaStyle: {} }],
+          });
+          m.setOption({
+            ...common,
+            series: [{ type: 'line', smooth: true, data: d.mem, name: '内存(MB)', areaStyle: {} }],
+          });
+          this._charts.set('dlg-health', h);
+          this._charts.set('dlg-resp', r);
+          this._charts.set('dlg-mem', m);
+          echarts.connect([h, r, m]);
+        };
+        this.ensureEChartsLoaded()
+          .then(updateCharts)
+          .catch(() => {});
+
+        const close = () => {
+          try {
+            document.body.removeChild(overlay);
+          } catch {}
+        };
+        container.querySelector('.spm-x')?.addEventListener('click', close);
+        container.addEventListener('click', e => {
+          const btn = e.target.closest('button[data-act]');
+          if (!btn) return;
+          const act = btn.getAttribute('data-act');
+          if (act === 'export') {
+            try {
+              const charts = ['dlg-health', 'dlg-resp', 'dlg-mem'].map(k => this._charts.get(k));
+              new DataExporter().exportToJSON(
+                charts.map(c => c && c.getOption()),
+                'spm-stats-echarts.json',
+              );
+            } catch {}
+          } else if (/^w\d+$/.test(act)) {
+            win = Number(act.slice(1)) || 60;
+            localStorage.setItem('spm.stats.window', String(win));
+            this.ensureEChartsLoaded()
+              .then(updateCharts)
+              .catch(() => {});
+          }
+        });
+      } catch (e) {
+        console.error(e);
+      }
+    }
+
+    // 活动详情弹窗
+    openActivityDetailDialog(activity) {
+      try {
+        const overlay = this.createOverlay();
+        const wrap = document.createElement('div');
+        wrap.className = 'spm-dialog';
+        const a = activity || {};
+        const t = a.type || 'info';
+        const icon = this.getActivityIcon(t);
+        const ts = a.timestamp ? this.formatRelativeTime(a.timestamp) : '—';
+        const desc = a.description || '—';
+        const det = a.details || '';
+        wrap.innerHTML = `
+          <div class="hd">活动详情 <button class="spm-x" aria-label="close">✕</button></div>
+          <div class="bd">
+            <div class="spm-list-grid">
+              <div><span class="spm-chip">类型</span> ${icon} ${escapeHtml(String(t))}</div>
+              <div><span class="spm-chip">时间</span> ${escapeHtml(ts)}</div>
+              <div style="grid-column:1/-1"><span class="spm-chip">描述</span> ${escapeHtml(desc)}</div>
+              ${det ? `<div style="grid-column:1/-1"><span class="spm-chip">详情</span> ${escapeHtml(det)}</div>` : ''}
+              <div style="grid-column:1/-1">
+                <div class="spm-section-sub">原始数据</div>
+                <pre class="spm-pre">${escapeHtml(JSON.stringify(a, null, 2))}</pre>
+              </div>
+            </div>
+          </div>
+          <div class="ft">
+            <button class="spm-btn" data-act="close">关闭</button>
+          </div>
+        `;
+        overlay.appendChild(wrap);
+        document.body.appendChild(overlay);
+        const close = () => {
+          try {
+            document.body.removeChild(overlay);
+          } catch {}
+        };
+        wrap.querySelector('.spm-x')?.addEventListener('click', close);
+        wrap.querySelector('[data-act="close"]')?.addEventListener('click', close);
+      } catch (e) {
+        console.error('[SPM] 打开活动详情失败', e);
+      }
+    }
+
+    // 卡片折叠：点击标题切换并本地持久化
+    setupCardCollapse(container) {
+      try {
+        const key = 'spm.overview.collapse';
+        const state = (() => {
+          try {
+            return JSON.parse(localStorage.getItem(key) || '{}');
+          } catch {
+            return {};
+          }
+        })();
+        container.querySelectorAll('.spm-card').forEach((card, idx) => {
+          const title = card.querySelector('.spm-card-title');
+          if (!title) return;
+          const id = title.textContent?.trim() || `card-${idx}`;
+          if (state[id]) card.classList.add('collapsed');
+          title.addEventListener(
+            'click',
+            () => {
+              card.classList.toggle('collapsed');
+              const val = card.classList.contains('collapsed');
+              state[id] = val;
+              try {
+                localStorage.setItem(key, JSON.stringify(state));
+              } catch {}
+            },
+            { passive: true },
+          );
+        });
+      } catch {}
     }
 
     // 生成离线HTML报告（内联样式 + 简要可视化）
@@ -4934,6 +6357,11 @@
       const mvuRecords = (mvu.rows || []).map((row, i) => this.dataManager.mapMVURowToRecord(row, i, mvu.tableIndex));
       const history = this.dataManager.getHistory();
       const combined = [...mvuRecords, ...history];
+
+      // 调试：输出合并后的数据
+      if (CONFIG.debug && combined.length > 0) {
+        console.log('[表格调试] 合并数据前3条:', combined.slice(0, 3));
+      }
       const filtered = combined.filter(r => {
         if (!this.filterByType(r, this.currentTableType)) return false;
         if (this.uiFilters.source !== 'all') {
@@ -4974,6 +6402,21 @@
 				</tr>`;
       const tbody = rows
         .map(r => {
+          // 调试：查看实际数据结构
+          if (CONFIG.debug) {
+            console.log('[表格调试] 记录数据结构:', {
+              id: r.id,
+              source: r.source,
+              timestamp: r.timestamp,
+              data: r.data,
+              character: r.data?.interaction?.currentCharacter,
+              persona: r.data?.persona?.currentPersona,
+              technique: r.data?.technique?.currentTechnique,
+              resonance: r.data?.resonance,
+              exp: r.data?.evolution?.experienceTracking?.total_exp,
+            });
+          }
+
           const res =
             typeof r.data?.resonance === 'number'
               ? r.data.resonance
@@ -4988,10 +6431,10 @@
           const resPct = hasRes ? Math.max(0, Math.min(100, Math.round(resNum))) : 0; // 0-100 取整
           return `
 					<tr class="spm-row" data-id="${rid}">
-						<td>${escapeHtml(r.timestamp || '')}</td>
-						<td>${escapeHtml(r.data?.interaction?.currentCharacter || '')}</td>
-						<td>${escapeHtml(r.data?.persona?.currentPersona || '')}</td>
-						<td>${escapeHtml(r.data?.technique?.currentTechnique || '')}</td>
+						<td data-debug="timestamp">${escapeHtml(r.timestamp || '')}</td>
+						<td data-debug="character">${escapeHtml(r.data?.interaction?.currentCharacter || '')}</td>
+						<td data-debug="persona">${escapeHtml(r.data?.persona?.currentPersona || '')}</td>
+						<td data-debug="technique">${escapeHtml(r.data?.technique?.currentTechnique || '')}</td>
 						<td>${
               hasRes
                 ? `<div class="spm-res"><div class="spm-res-bar" style="width:${resPct}%"></div><div class="spm-res-text">${escapeHtml(
@@ -5741,6 +7184,403 @@
       this.eventManager.resumeAutoUpdate();
       document.body.classList.remove('modal-open');
     }
+
+    // 动态加载 ECharts（CDN）
+    ensureEChartsLoaded() {
+      if (window.echarts) return Promise.resolve(window.echarts);
+      if (this._echartsPromise) return this._echartsPromise;
+      this._echartsPromise = new Promise((resolve, reject) => {
+        try {
+          const script = document.createElement('script');
+          script.src = 'https://cdn.jsdelivr.net/npm/echarts@5/dist/echarts.min.js';
+          script.async = true;
+          script.onload = () => resolve(window.echarts);
+          script.onerror = () => reject(new Error('ECharts load failed'));
+          document.head.appendChild(script);
+        } catch (e) {
+          reject(e);
+        }
+      });
+      return this._echartsPromise;
+    }
+
+    // 功能卡片标题的状态点（🟢🟡🔴）
+    updateControlCenterStatusDots(container) {
+      if (!container) return;
+      try {
+        const titles = container.querySelectorAll('.spm-card-title');
+        const snap = this.buildQuickSnapshot ? this.buildQuickSnapshot() : null;
+        const statusFor = () => {
+          if (!snap) return { color: 'yellow', icon: '🟡', title: '未知' };
+          const health = Number(snap?.spm_system?.performance?.health_score || 0);
+          const recent = Array.isArray(snap?.activity_log?.recent_activities)
+            ? snap.activity_log.recent_activities.length
+            : 0;
+          const hasError = (snap?.activity_log?.recent_activities || []).some(a => /error/i.test(a.type || ''));
+          let color = 'green';
+          if (hasError || health < 50) color = 'red';
+          else if (health < 75) color = 'yellow';
+          const icon = color === 'green' ? '🟢' : color === 'yellow' ? '🟡' : '🔴';
+          const title = `健康:${isFinite(health) ? Math.round(health) : 0}% · 活动:${recent}`;
+          return { color, icon, title };
+        };
+        titles.forEach(h => {
+          const s = statusFor();
+          let dot = h.querySelector('.spm-status-dot');
+          if (!dot) {
+            dot = document.createElement('span');
+            dot.className = 'spm-status-dot';
+            h.appendChild(dot);
+          }
+          dot.setAttribute('data-status', s.color);
+          dot.textContent = s.icon;
+          dot.title = s.title;
+        });
+      } catch {}
+    }
+
+    // 控制中心网格中每个项目的状态点
+    updateControlGridStatus(container) {
+      if (!container) return;
+      try {
+        const snap = this.buildQuickSnapshot ? this.buildQuickSnapshot() : null;
+        const health = Number(snap?.spm_system?.performance?.health_score || 0);
+        const errors = (snap?.activity_log?.recent_activities || []).filter(a => /error/i.test(a.type || ''));
+        const warn = (snap?.activity_log?.recent_activities || []).filter(a => /warn/i.test(a.type || ''));
+        const sysActive = String(snap?.spm_system?.status || '').toLowerCase();
+        const isActive = sysActive === 'active' || sysActive === '运行中';
+        const colorSet = (condOk, condWarn) => (condOk ? 'green' : condWarn ? 'yellow' : 'red');
+        const iconOf = c => (c === 'green' ? '🟢' : c === 'yellow' ? '🟡' : '🔴');
+
+        const rules = {
+          'toggle-activation': () => colorSet(isActive, !isActive && health >= 50),
+          'open-persona-mix': () => colorSet(true, false),
+          'advanced-interaction': () => colorSet(health >= 70 && errors.length === 0, warn.length > 0),
+          'context-analysis': () => colorSet(health >= 60, warn.length > 0),
+          'line-gen': () => colorSet(health >= 60, warn.length > 0),
+          'pose-suggest': () => colorSet(health >= 60, warn.length > 0),
+          'data-query': () => colorSet(true, false),
+          'system-validate': () => colorSet(errors.length === 0, warn.length > 0),
+          'global-settings': () => 'green',
+          'restore-defaults': () => 'green',
+        };
+        container.querySelectorAll('.spm-ctrl-item .state .spm-status-dot[data-role]').forEach(dot => {
+          const role = dot.getAttribute('data-role') || '';
+          const color = (rules[role] || (() => 'yellow'))();
+          dot.setAttribute('data-status', color);
+          dot.textContent = iconOf(color);
+          dot.title = `健康:${isFinite(health) ? Math.round(health) : 0}% · 错误:${errors.length} · 预警:${
+            warn.length
+          }`;
+        });
+      } catch {}
+    }
+
+    // === 新增：系统健康检查和验证功能 ===
+
+    async performSystemHealthCheck() {
+      const startTime = performance.now();
+      const report = {
+        timestamp: new Date().toISOString(),
+        overall_health: 0,
+        checks: [],
+        performance: {},
+        recommendations: [],
+      };
+
+      // 1. SPM 5.5 系统检查
+      const spm55Ready = this.dependencyChecker.isSPM55Ready();
+      report.checks.push({
+        name: 'SPM 5.5 系统就绪',
+        status: spm55Ready ? 'pass' : 'fail',
+        message: spm55Ready ? 'SPM 5.5 系统正常' : 'SPM 5.5 系统未就绪，TavernHelper API不可用',
+        score: spm55Ready ? 25 : 0,
+      });
+
+      // 2. SPM 6.0 监督层检查
+      const spm6Available = this.dependencyChecker.hasSPM6Supervisor();
+      report.checks.push({
+        name: 'SPM 6.0 监督层',
+        status: spm6Available ? 'pass' : 'warn',
+        message: spm6Available ? 'SPM 6.0 监督层可用' : 'SPM 6.0 监督层不可用，使用兼容模式',
+        score: spm6Available ? 25 : 10,
+      });
+
+      // 3. 数据完整性检查
+      const mvu = this.dataManager.getMVUTableDataLocal();
+      const history = this.dataManager.getHistory();
+      const hasData = (mvu.rows && mvu.rows.length > 0) || history.length > 0;
+      report.checks.push({
+        name: '数据完整性',
+        status: hasData ? 'pass' : 'warn',
+        message: hasData
+          ? `MVU表: ${mvu.rows?.length || 0}行, 历史: ${history.length}条`
+          : '无有效数据，可注入测试数据',
+        score: hasData ? 25 : 5,
+      });
+
+      // 4. 本地存储检查
+      let storageOk = true;
+      try {
+        localStorage.setItem('spm_health_test', 'test');
+        localStorage.removeItem('spm_health_test');
+      } catch (e) {
+        storageOk = false;
+      }
+      report.checks.push({
+        name: '本地存储',
+        status: storageOk ? 'pass' : 'fail',
+        message: storageOk ? '本地存储正常' : '本地存储不可用',
+        score: storageOk ? 25 : 0,
+      });
+
+      // 计算总体健康度
+      report.overall_health = report.checks.reduce((sum, check) => sum + check.score, 0);
+
+      // 性能指标
+      const endTime = performance.now();
+      report.performance = {
+        check_duration: Math.round(endTime - startTime),
+        memory_usage: this.estimateMemoryUsage(),
+        cache_hit_rate: this.dataManager.cache.getStats().hitRate,
+      };
+
+      // 生成建议
+      if (report.overall_health < 50) {
+        report.recommendations.push('系统健康度较低，建议检查SPM 5.5系统安装');
+      }
+      if (!spm55Ready) {
+        report.recommendations.push('SPM 5.5系统未就绪，请确保TavernHelper正确加载');
+      }
+      if (!hasData) {
+        report.recommendations.push('建议注入测试数据以验证系统功能');
+      }
+
+      return report;
+    }
+
+    async performSystemVerification() {
+      const report = {
+        timestamp: new Date().toISOString(),
+        verification_passed: true,
+        tests: [],
+        errors: [],
+      };
+
+      // 测试1: 依赖项验证
+      try {
+        const hasJQuery = typeof window.$ !== 'undefined';
+        const hasTavernHelper = typeof window.TavernHelper !== 'undefined';
+        report.tests.push({
+          name: '依赖项检查',
+          passed: true,
+          details: `jQuery: ${hasJQuery ? '✓' : '✗'}, TavernHelper: ${hasTavernHelper ? '✓' : '✗'}`,
+        });
+      } catch (e) {
+        report.tests.push({ name: '依赖项检查', passed: false, error: e.message });
+        report.verification_passed = false;
+      }
+
+      // 测试2: 数据读写验证
+      try {
+        const testData = { test: true, timestamp: Date.now() };
+        this.dataManager.addToHistory(testData);
+        const retrieved = this.dataManager.getHistory();
+        const found = retrieved.some(r => r.test === true);
+
+        if (found) {
+          // 清理测试数据
+          const filtered = retrieved.filter(r => !r.test);
+          this.dataManager.setHistory(filtered);
+        }
+
+        report.tests.push({
+          name: '数据读写测试',
+          passed: found,
+          details: found ? '数据读写正常' : '数据读写异常',
+        });
+        if (!found) report.verification_passed = false;
+      } catch (e) {
+        report.tests.push({ name: '数据读写测试', passed: false, error: e.message });
+        report.verification_passed = false;
+      }
+
+      // 测试3: MVU表格操作验证
+      try {
+        const testRow = {
+          timestamp: new Date().toISOString(),
+          character: 'TestChar',
+          persona: 'TestPersona',
+          technique: 'TestTech',
+          resonance: 50,
+          experience: 100,
+        };
+        await this.dataManager.addMVURow(testRow, '99'); // 使用测试表索引
+
+        // 读取测试表
+        const testTable = this.dataManager._getMVURowsByIndex('99');
+        const mvuTestPassed = testTable.length > 0;
+
+        if (mvuTestPassed) {
+          // 清理测试数据
+          this.dataManager._setMVURowsByIndex('99', []);
+        }
+
+        report.tests.push({
+          name: 'MVU表格操作',
+          passed: mvuTestPassed,
+          details: mvuTestPassed ? 'MVU表格读写正常' : 'MVU表格读写异常',
+        });
+        if (!mvuTestPassed) report.verification_passed = false;
+      } catch (e) {
+        report.tests.push({ name: 'MVU表格操作', passed: false, error: e.message });
+        report.verification_passed = false;
+      }
+
+      return report;
+    }
+
+    estimateMemoryUsage() {
+      try {
+        // 估算关键对象的内存使用
+        const mvuData = this.dataManager.getMVUTableDataLocal();
+        const history = this.dataManager.getHistory();
+        const mvuSize = JSON.stringify(mvuData).length;
+        const historySize = JSON.stringify(history).length;
+        return Math.round((mvuSize + historySize) / 1024); // KB
+      } catch {
+        return 0;
+      }
+    }
+
+    showSystemHealthDialog(report) {
+      const getStatusColor = status => {
+        switch (status) {
+          case 'pass':
+            return '#10b981';
+          case 'warn':
+            return '#f59e0b';
+          case 'fail':
+            return '#ef4444';
+          default:
+            return '#6b7280';
+        }
+      };
+
+      const getHealthColor = score => {
+        if (score >= 80) return '#10b981';
+        if (score >= 60) return '#f59e0b';
+        return '#ef4444';
+      };
+
+      const checksHtml = report.checks
+        .map(
+          check => `
+        <div style="display:flex; align-items:center; gap:8px; margin:4px 0;">
+          <div style="width:12px; height:12px; border-radius:50%; background:${getStatusColor(check.status)};"></div>
+          <span style="font-weight:bold;">${check.name}:</span>
+          <span>${check.message}</span>
+          <span style="margin-left:auto; color:#6b7280;">${check.score}分</span>
+        </div>
+      `,
+        )
+        .join('');
+
+      const recommendationsHtml =
+        report.recommendations.length > 0
+          ? `
+        <div style="margin-top:16px;">
+          <div style="font-weight:bold; margin-bottom:8px;">🔧 优化建议:</div>
+          ${report.recommendations.map(r => `<div style="margin:4px 0;">• ${r}</div>`).join('')}
+        </div>
+      `
+          : '';
+
+      const overlay = this.createOverlay();
+      overlay.innerHTML = `
+        <div style="background:var(--spm-card); border-radius:12px; padding:24px; max-width:600px; max-height:80vh; overflow-y:auto;">
+          <div style="display:flex; align-items:center; gap:12px; margin-bottom:20px;">
+            <div style="font-size:24px;">🏥</div>
+            <h3 style="margin:0; font-size:20px;">系统健康检查报告</h3>
+            <button onclick="this.closest('.spm-overlay').remove()" style="margin-left:auto; background:none; border:none; font-size:20px; cursor:pointer; color:var(--spm-text);">×</button>
+          </div>
+          
+          <div style="text-align:center; margin-bottom:20px;">
+            <div style="font-size:48px; font-weight:bold; color:${getHealthColor(report.overall_health)};">
+              ${report.overall_health}%
+            </div>
+            <div style="color:var(--spm-text-muted);">总体健康度</div>
+          </div>
+
+          <div style="margin-bottom:20px;">
+            <div style="font-weight:bold; margin-bottom:8px;">🔍 检查项目:</div>
+            ${checksHtml}
+          </div>
+
+          <div style="margin-bottom:20px;">
+            <div style="font-weight:bold; margin-bottom:8px;">⚡ 性能指标:</div>
+            <div style="margin:4px 0;">检查耗时: ${report.performance.check_duration}ms</div>
+            <div style="margin:4px 0;">内存使用: ${report.performance.memory_usage}KB</div>
+            <div style="margin:4px 0;">缓存命中率: ${Math.round(report.performance.cache_hit_rate)}%</div>
+          </div>
+
+          ${recommendationsHtml}
+
+          <div style="margin-top:20px; text-align:center;">
+            <button onclick="this.closest('.spm-overlay').remove()" class="spm-tab">关闭</button>
+          </div>
+        </div>
+      `;
+    }
+
+    showSystemVerificationDialog(report) {
+      const testsHtml = report.tests
+        .map(
+          test => `
+        <div style="display:flex; align-items:center; gap:8px; margin:8px 0; padding:8px; background:${
+          test.passed ? 'rgba(16,185,129,0.1)' : 'rgba(239,68,68,0.1)'
+        }; border-radius:6px;">
+          <div style="font-size:16px;">${test.passed ? '✅' : '❌'}</div>
+          <div style="flex:1;">
+            <div style="font-weight:bold;">${test.name}</div>
+            ${test.details ? `<div style="font-size:14px; color:var(--spm-text-muted);">${test.details}</div>` : ''}
+            ${test.error ? `<div style="font-size:14px; color:#ef4444;">错误: ${test.error}</div>` : ''}
+          </div>
+        </div>
+      `,
+        )
+        .join('');
+
+      const overlay = this.createOverlay();
+      overlay.innerHTML = `
+        <div style="background:var(--spm-card); border-radius:12px; padding:24px; max-width:600px; max-height:80vh; overflow-y:auto;">
+          <div style="display:flex; align-items:center; gap:12px; margin-bottom:20px;">
+            <div style="font-size:24px;">🔧</div>
+            <h3 style="margin:0; font-size:20px;">系统验证报告</h3>
+            <button onclick="this.closest('.spm-overlay').remove()" style="margin-left:auto; background:none; border:none; font-size:20px; cursor:pointer; color:var(--spm-text);">×</button>
+          </div>
+          
+          <div style="text-align:center; margin-bottom:20px;">
+            <div style="font-size:48px;">${report.verification_passed ? '✅' : '❌'}</div>
+            <div style="font-size:18px; font-weight:bold; color:${report.verification_passed ? '#10b981' : '#ef4444'};">
+              ${report.verification_passed ? '验证通过' : '验证失败'}
+            </div>
+            <div style="color:var(--spm-text-muted); font-size:14px;">
+              ${new Date(report.timestamp).toLocaleString()}
+            </div>
+          </div>
+
+          <div style="margin-bottom:20px;">
+            <div style="font-weight:bold; margin-bottom:12px;">🧪 验证测试:</div>
+            ${testsHtml}
+          </div>
+
+          <div style="margin-top:20px; text-align:center;">
+            <button onclick="this.closest('.spm-overlay').remove()" class="spm-tab">关闭</button>
+          </div>
+        </div>
+      `;
+    }
   }
 
   // Error handler to collect and expose errors
@@ -5789,7 +7629,7 @@
         errorHandler,
       };
       await uiRenderer.init();
-      eventManager.setupAutoUpdate(configManager.get('updateInterval'));
+      eventManager.setupAutoUpdate(configManager.get('autoSyncInterval') || configManager.get('updateInterval'));
       try {
         await dataManager.getSystemData();
       } catch (e) {
@@ -5803,4 +7643,3 @@
     }
   })();
 })();
-
