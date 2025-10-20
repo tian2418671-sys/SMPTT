@@ -1,13 +1,12 @@
 {
   "name": "spm-status-monitor-extension",
-  "version": "8.3.0",
-  "description": "SPM 状态监控与数据表格V8.3（集成 SPM 6.0/5.5/MVU，支持自动写入 8.1 表格，完整自检系统）",
+  "version": "8.7.0",
+  "description": "SPM Status Monitor SillyTavern扩展 - 角色状态监控与数据分析",
   "private": true,
-  "type": "module",
-  "main": "index.js",
+  "main": "main.js",
   "repository": {
     "type": "git",
-    "url": "https://github.com/tian2418671-sys/SMPZTL.git"
+    "url": "https://github.com/tian2418671-sys/SMPYYZZXX.git"
   },
   "keywords": [
     "sillytavern",

@@ -1,0 +1,28 @@
+{
+  "display_name": "SPM Status Monitor",
+  "loading_order": 10,
+  "requires": [],
+  "optional": [],
+  "js": "index.js",
+  "css": "style.css",
+  "author": "tian2418671-sys",
+  "version": "8.7.0",
+  "homePage": "https://github.com/tian2418671-sys/SMPYYZZXX",
+  "auto_update": false,
+  "description": "专为SillyTavern设计的高级角色状态监控扩展",
+  "tags": [
+    "monitoring",
+    "character",
+    "status",
+    "ui"
+  ],
+  "keywords": [
+    "spm",
+    "status",
+    "monitor",
+    "character"
+  ],
+  "supports_ui_layout": true,
+  "supports_mobile": true,
+  "supports_function_calling": true
+}
